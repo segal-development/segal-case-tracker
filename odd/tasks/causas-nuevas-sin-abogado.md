@@ -59,6 +59,13 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   3. A causa without a lawyer is re-checked only if more than 7 days have passed since its last review.
   4. In the results, causas seen for the first time are marked "Nueva".
 
+- **S15 — Visible progress while searching.** Quote (L16): "MEJOREMOS ESTA PANTALLA Y PONGAMOS ALGO QUE ESTA CARGANDO".
+  - While pendiente/en_curso, the status card shows: a spinner and a progress bar ("Revisados X de Y tribunales"), the state ("Pendiente de iniciar" / "En curso desde las HH:MM"), "Causas sin abogado encontradas hasta ahora: N", and the causas already found listed below as they arrive (refreshed every 60 s).
+- **S16 — Excel export.** Quote (L16): "QUIERO SABER SI ESA BUSQUEDA DE DATOS SE PODRA EXPORTAR A EXCEL CUANDO TERMINE".
+  - A "Descargar Excel" button exports every causa of the search: Fecha ingreso, ROL, Tribunal, Carátula, Nueva (Sí/No), Texto de la demanda.
+  - The demand text is cut at 32,000 characters to fit an Excel cell.
+  - Available when the search is lista. While en_curso, the button exports what was found so far.
+
 ## Tasks
 
 | ID | Specs | Route | Commit |
@@ -72,6 +79,9 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 | T6 | S13, S14 (backend) | worker, backend: migration 096 revision cache, 5-min station job, `nueva` flag | |
 | T7 | S14.4 (UI) | worker, front: "Nueva" pill in the results | |
+
+| T8 | S15, S16 (backend) | worker, backend: `iniciada_at` on the search object; `GET /api/v1/publico/demandas/{token}/export?busqueda_id=N` → `{ items: [{ fecha_ingreso, rol, tribunal, caratulado, nueva, texto_demanda }] }`, every item of that search, no paging, ordered by fecha_ingreso desc then rol; same token/404/noindex/no-store rules; route allow-listed in `PROCURADOR_ALLOWED` | |
+| T9 | S15, S16 (UI) | worker, front: progress card + partial results + Excel button (existing `exportRowsToExcel`) | |
 
 ### Cache contract (T6 ↔ T7)
 
@@ -162,4 +172,6 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 - **L15 (30/11, Marcelo, verbatim):** "Cuando ira a tomar esa solicitud y la hara? ya que igual es una solicitud super corta... entonces tambien me surgen dudas sobre quizas estar consultando cuando se puedan repetir las fechas y los datos.. es decir cachear los datos y para futuras consultas.. mostrar lo nuevo que aparece o algo asi.. para optimizar esto... igual estoy abierto a sugerencias"
   - Answers: "Revisar cada 5 minutos (recomendado)"; "Sí, así (recomendado)".
   - The first real search, #1, was created 15:37 (1º Civil Santiago, 01/06/2026) and waited in `pendiente` behind the current lawyer unit.
+- **L16 (30/11 16:53, Marcelo, verbatim):** "PERO ENTONCES MEJOREMOS ESTA PANTALLA Y PONGAMOS ALGO QUE ESTA CARGANDO Y TODA ESA MIERDA : [captura 4.52.20 p.m.] TAMBIEN QUIERO SABER SI ESA BUSQUEDA DE DATOS SE PODRA EXPORTAR A EXCEL CUANDO TERMINE"
+  - Context: search #1 started 16:42, after Marcelo ran Segal-Worker-Restart by hand. The remote reset does NOT update the code; only the 04:00 Segal-Worker-Restart task does.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).
