@@ -162,6 +162,7 @@ def _busqueda_out(db: Session, b: BusquedaPublica) -> dict:
         "guardadas": b.guardadas,
         "nuevas": _nuevas(db, b),
         "creada_at": b.creada_at,
+        "iniciada_at": b.iniciada_at,
         "terminada_at": b.terminada_at,
     }
 
@@ -219,6 +220,36 @@ def busqueda_actual(token: str, response: Response, db: Session = Depends(get_db
     _validate_token(db, token)
     b = db.query(BusquedaPublica).order_by(BusquedaPublica.id.desc()).first()
     return _busqueda_out(db, b) if b is not None else None
+
+
+@router.get("/demandas/{token}/export")
+def exportar_demandas(token: str, response: Response, busqueda_id: int = Query(...), db: Session = Depends(get_db)):
+    _no_index(response)
+    _validate_token(db, token)
+    creada_at = db.query(BusquedaPublica.creada_at).filter(BusquedaPublica.id == busqueda_id).first()
+    if creada_at is None:
+        raise HTTPException(status_code=404, detail="Búsqueda no encontrada.", headers=_HEADERS)
+    creada = creada_at[0]
+    rows = (
+        db.query(DemandaPublica)
+        .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
+        .filter(BusquedaPublicaDemanda.busqueda_id == busqueda_id)
+        .order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.rol)
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "fecha_ingreso": d.fecha_ingreso,
+                "rol": d.rol,
+                "tribunal": d.tribunal,
+                "caratulado": d.caratulado,
+                "nueva": d.encontrada_at is not None and d.encontrada_at >= creada,
+                "texto_demanda": d.texto_demanda,
+            }
+            for d in rows
+        ]
+    }
 
 
 @router.get("/demandas/{token}/{demanda_id}")

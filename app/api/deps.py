@@ -471,6 +471,7 @@ PROCURADOR_ALLOWED = frozenset(
         ("GET", "/publico/demandas/{token}/tribunales"),
         ("POST", "/publico/demandas/{token}/busquedas"),
         ("GET", "/publico/demandas/{token}/busquedas/actual"),
+        ("GET", "/publico/demandas/{token}/export"),
     }
 )
 PROCURADOR_FORBIDDEN_DETAIL = "Tu perfil de procurador no tiene acceso a esta sección."
