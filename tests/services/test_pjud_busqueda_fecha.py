@@ -61,8 +61,11 @@ def _text(monkeypatch):
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 150, raising=False)
 
 
+DIAG = ("busquedas_ok", "busquedas_fallidas", "ultimo_error")
+
+
 def _basic(c):
-    return {k: v for k, v in c.items() if k != "detalles_por_dia"}
+    return {k: v for k, v in c.items() if k not in ("detalles_por_dia", *DIAG)}
 
 
 D = date(2026, 11, 24)
@@ -264,3 +267,67 @@ def test_budget_remaining_is_cap_minus_used_today(db, monkeypatch):
     db.commit()
     assert svc.presupuesto_restante(db, HOY) == 0
     assert svc.presupuesto_restante(db, date(2026, 11, 28)) == 150
+
+
+class _PartialFail(FakeDriver):
+    def __init__(self, bad, exc):
+        super().__init__(tribunales=[("259", TRIB), ("260", "2º"), ("261", "3º")])
+        self.bad, self.exc = set(bad), exc
+
+    async def buscar(self, corte, tribunal, desde, hasta):
+        if tribunal in self.bad:
+            raise self.exc
+        return await super().buscar(corte, tribunal, desde, hasta) if tribunal == "259" else []
+
+
+@pytest.mark.asyncio
+async def test_failed_searches_are_counted_and_last_error_persisted_in_every_day(db):
+    long_msg = "boom " + "x" * 400
+    await _run(db, _PartialFail({"260", "261"}, TimeoutError(long_msg)))
+    runs = db.query(BusquedaFechaRun).filter_by(corte="90").all()
+    assert len(runs) == 3
+    for r in runs:
+        assert r.contadores["busquedas_ok"] == 1 and r.contadores["busquedas_fallidas"] == 2
+        assert r.contadores["ultimo_error"] == "TimeoutError: " + long_msg[:200]
+        assert "detalles_por_dia" in r.contadores  # ledger kept
+    for r in runs:  # unchanged rule: failed when the day saved nothing, partial otherwise
+        assert r.status == ("partial" if r.contadores["guardadas"] else "failed")
+    assert {r.status for r in runs} == {"partial", "failed"}
+
+
+@pytest.mark.asyncio
+async def test_all_searches_failing_is_failed_and_diagnosed(db):
+    await _run(db, FakeDriver(fail_search=True))
+    for r in db.query(BusquedaFechaRun).all():
+        assert r.status == "failed"
+        assert r.contadores["busquedas_ok"] == 0 and r.contadores["busquedas_fallidas"] == 1
+        assert r.contadores["ultimo_error"] == "RuntimeError: search failed"
+
+
+@pytest.mark.asyncio
+async def test_listing_failure_is_recorded_as_last_error(db):
+    class Boom(FakeDriver):
+        async def listar_tribunales(self, corte):
+            raise ValueError("no options")
+
+    await _run(db, Boom())
+    for r in db.query(BusquedaFechaRun).all():
+        assert r.status == "failed"
+        assert r.contadores["busquedas_fallidas"] == 1
+        assert r.contadores["ultimo_error"] == "ValueError: no options"
+
+
+@pytest.mark.asyncio
+async def test_error_text_strips_detalle_tokens(db):
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlMTIz"
+    await _run(db, _PartialFail({"259"}, RuntimeError(f"fail detalle={jwt} end")))
+    err = db.query(BusquedaFechaRun).first().contadores["ultimo_error"]
+    assert jwt not in err and "eyJ" not in err and err.startswith("RuntimeError: fail")
+
+
+@pytest.mark.asyncio
+async def test_clean_run_has_zero_failures_and_no_last_error(db):
+    await _run(db, FakeDriver())
+    for r in db.query(BusquedaFechaRun).all():
+        assert r.contadores["busquedas_ok"] == 1 and r.contadores["busquedas_fallidas"] == 0
+        assert "ultimo_error" not in r.contadores

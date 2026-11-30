@@ -8,6 +8,7 @@ per-(fecha, corte) run records. The demand PDF is read in memory and never store
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, datetime, timedelta
 
 from sqlalchemy.exc import IntegrityError
@@ -24,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 _COUNTERS = ("encontradas", "c", "con_abogado", "guardadas", "errores", "detalles")
 _LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day by this run row}
+
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")  # JWT-like detalle token
+
+
+def _error_text(exc: BaseException) -> str:
+    """``"<Class>: <first 200 chars of the message>"`` with token-looking strings removed."""
+    msg = _TOKEN_RE.sub("[token]", str(exc))[:200]
+    return f"{type(exc).__name__}: {msg}"
 
 
 def _days(desde: date, hasta: date) -> list[date]:
@@ -66,11 +76,11 @@ def _get_run(db: Session, fecha: date, corte: str) -> BusquedaFechaRun:
     return run
 
 
-def _persist(db, runs, counters, ledger, ledger_base, hoy_key) -> None:
+def _persist(db, runs, counters, ledger, ledger_base, hoy_key, diag) -> None:
     """Write the running counters so a crash keeps the day's budget accounting."""
     for d, run in runs.items():
         ledger[d][hoy_key] = ledger_base[d] + counters[d]["detalles"]
-        run.contadores = {**counters[d], _LEDGER: dict(ledger[d])}
+        run.contadores = {**counters[d], **diag, _LEDGER: dict(ledger[d])}
     db.commit()
 
 
@@ -110,21 +120,27 @@ async def run_busqueda(
         ledger_base = {d: int(ledger[d].get(hoy_key, 0)) for d in dias}
         pendientes = dict.fromkeys(dias, 0)
         search_failed = False
-        _persist(db, runs, counters, ledger, ledger_base, hoy_key)
+        diag: dict = {"busquedas_ok": 0, "busquedas_fallidas": 0}  # same for every day of the corte
+        _persist(db, runs, counters, ledger, ledger_base, hoy_key, diag)
 
         try:
             tribunales = await driver.listar_tribunales(corte)
-        except Exception:
+        except Exception as exc:
             logger.exception("Publico fecha: listing tribunals failed (corte=%s)", corte)
+            diag["busquedas_fallidas"] += 1
+            diag["ultimo_error"] = _error_text(exc)
             tribunales, search_failed = [], True
 
         for trib_value, _trib_name in tribunales:
             try:
                 filas = await driver.buscar(corte, trib_value, desde, hasta)
-            except Exception:
+            except Exception as exc:
                 logger.exception("Publico fecha: search failed (corte=%s tribunal=%s)", corte, trib_value)
                 search_failed = True
+                diag["busquedas_fallidas"] += 1
+                diag["ultimo_error"] = _error_text(exc)
                 continue
+            diag["busquedas_ok"] += 1
 
             for fila in filas:
                 run = runs.get(fila.fecha) if fila.fecha else None
@@ -177,7 +193,7 @@ async def run_busqueda(
                     logger.exception("Publico fecha: row failed (%s)", fila.rol)
                 db.commit()
 
-            _persist(db, runs, counters, ledger, ledger_base, hoy_key)
+            _persist(db, runs, counters, ledger, ledger_base, hoy_key, diag)
 
         now = datetime.utcnow()
         for d, run in runs.items():
@@ -189,7 +205,7 @@ async def run_busqueda(
             else:
                 run.status = "done"
             ledger[d][hoy_key] = ledger_base[d] + cnt["detalles"]
-            run.contadores = {**cnt, _LEDGER: ledger[d]}
+            run.contadores = {**cnt, **diag, _LEDGER: ledger[d]}
             run.finished_at = now
             summary["guardadas"] += cnt["guardadas"]
             summary["errores"] += cnt["errores"]
