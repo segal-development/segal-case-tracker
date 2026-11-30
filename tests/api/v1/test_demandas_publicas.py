@@ -51,7 +51,7 @@ def test_list_shape_ordering_and_headers(client, db, link):
     assert [i["id"] for i in body["items"]] == [b.id, c.id, a.id]
     item = body["items"][0]
     assert set(item) == {"id", "rol", "tribunal", "caratulado", "fecha_ingreso",
-                         "encontrada_at", "tiene_texto", "nueva"}
+                         "encontrada_at", "tiene_texto", "nueva", "vista"}
     assert item["fecha_ingreso"] == "2026-03-05"
     assert item["tiene_texto"] is False and body["items"][1]["tiene_texto"] is True
     assert "texto_demanda" not in item
@@ -110,6 +110,8 @@ def test_detail_shape_and_headers(client, db, link):
         "id": d.id, "rol": "C-1-2026", "tribunal": "1º Juzgado Civil de Santiago",
         "caratulado": "A / B", "fecha_ingreso": "2026-03-01",
         "encontrada_at": r.json()["encontrada_at"], "texto_demanda": "DEMANDA COMPLETA",
+        "procedimiento": None, "materia": None, "documento_codigo": None, "petitorio": [],
+        "partes": {"demandantes": [], "representantes": [], "demandados": []}, "vista": False,
     }
     assert r.json()["encontrada_at"]
     assert r.headers["x-robots-tag"] == "noindex, nofollow"

@@ -7,6 +7,7 @@ The token is a path param named ``token`` (redacted by the activity audit) and i
 import hashlib
 import hmac
 from datetime import date, datetime, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -19,6 +20,7 @@ from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica,
 from app.models.demanda_publica import DemandaPublica
 from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkToken
 from app.models.tribunal_publico import TribunalPublico
+from app.services import demanda_estructura as de
 
 router = APIRouter()
 
@@ -64,6 +66,7 @@ def listar_demandas(
     hasta: date | None = Query(None),
     q: str | None = Query(None),
     busqueda_id: int | None = Query(None),
+    estado: Literal["nuevas", "vistas"] | None = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -93,7 +96,14 @@ def listar_demandas(
     creada_at = None
     if busqueda_id is not None:
         creada_at = db.query(BusquedaPublica.creada_at).filter(BusquedaPublica.id == busqueda_id).scalar()
-    total = query.count()
+    # One aggregate query: every filter except ``estado``; ``vista_at`` NULL = nueva.
+    todas, vistas = query.with_entities(func.count(DemandaPublica.id), func.count(DemandaPublica.vista_at)).one()
+    conteos = {"todas": todas, "nuevas": todas - vistas, "vistas": vistas}
+    if estado == "nuevas":
+        query = query.filter(DemandaPublica.vista_at.is_(None))
+    elif estado == "vistas":
+        query = query.filter(DemandaPublica.vista_at.isnot(None))
+    total = conteos[estado or "todas"]
     rows = (
         query.order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.id.desc())
         .offset((page - 1) * per_page)
@@ -110,11 +120,13 @@ def listar_demandas(
                 "fecha_ingreso": d.fecha_ingreso,
                 "encontrada_at": d.encontrada_at,
                 "tiene_texto": bool(d.texto_demanda),
+                "vista": d.vista_at is not None,
                 "nueva": creada_at is not None and d.encontrada_at is not None and d.encontrada_at >= creada_at,
             }
             for d in rows
         ],
         "total": total,
+        "conteos": conteos,
         "page": page,
         "per_page": per_page,
     }
@@ -149,7 +161,18 @@ def _nuevas(db: Session, b: BusquedaPublica) -> int:
     )
 
 
-def _busqueda_out(db: Session, b: BusquedaPublica) -> dict:
+def _sin_revisar(db: Session, b: BusquedaPublica) -> int:
+    """Linked demandas nobody has opened yet."""
+    return (
+        db.query(func.count(DemandaPublica.id))
+        .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
+        .filter(BusquedaPublicaDemanda.busqueda_id == b.id, DemandaPublica.vista_at.is_(None))
+        .scalar()
+        or 0
+    )
+
+
+def _busqueda_dict(b: BusquedaPublica, nuevas: int, sin_revisar: int) -> dict:
     return {
         "id": b.id,
         "desde": b.desde,
@@ -160,11 +183,59 @@ def _busqueda_out(db: Session, b: BusquedaPublica) -> dict:
         "tribunales_revisados": b.tribunales_revisados,
         "encontradas": b.encontradas,
         "guardadas": b.guardadas,
-        "nuevas": _nuevas(db, b),
+        "nuevas": nuevas,
+        "sin_revisar": sin_revisar,
         "creada_at": b.creada_at,
         "iniciada_at": b.iniciada_at,
         "terminada_at": b.terminada_at,
     }
+
+
+def _busqueda_out(db: Session, b: BusquedaPublica) -> dict:
+    return _busqueda_dict(b, _nuevas(db, b), _sin_revisar(db, b))
+
+
+TODOS_NOMBRE = "Todos los tribunales"
+
+
+@router.get("/demandas/{token}/busquedas")
+def listar_busquedas(token: str, response: Response, db: Session = Depends(get_db)):
+    _no_index(response)
+    _validate_token(db, token)
+    busquedas = db.query(BusquedaPublica).order_by(BusquedaPublica.creada_at.desc(), BusquedaPublica.id.desc()).all()
+    if not busquedas:
+        return {"items": []}
+    # Grouped queries, independent of the number of searches.
+    nuevas: dict[int, int] = {}
+    sin_revisar: dict[int, int] = {}
+    for bid, creada, vista, encontrada in (
+        db.query(
+            BusquedaPublicaDemanda.busqueda_id,
+            BusquedaPublica.creada_at,
+            DemandaPublica.vista_at,
+            DemandaPublica.encontrada_at,
+        )
+        .join(BusquedaPublica, BusquedaPublica.id == BusquedaPublicaDemanda.busqueda_id)
+        .join(DemandaPublica, DemandaPublica.id == BusquedaPublicaDemanda.demanda_id)
+        .all()
+    ):
+        if vista is None:
+            sin_revisar[bid] = sin_revisar.get(bid, 0) + 1
+        if encontrada is not None and creada is not None and encontrada >= creada:
+            nuevas[bid] = nuevas.get(bid, 0) + 1
+    valores = {v for b in busquedas for v in (b.tribunales or []) if v != TODOS}
+    nombres = (
+        dict(db.query(TribunalPublico.value, TribunalPublico.nombre).filter(TribunalPublico.value.in_(valores)).all())
+        if valores
+        else {}
+    )
+    items = []
+    for b in busquedas:
+        d = _busqueda_dict(b, nuevas.get(b.id, 0), sin_revisar.get(b.id, 0))
+        vals = list(b.tribunales or [])
+        d["tribunales_nombres"] = [TODOS_NOMBRE] if vals == [TODOS] else [nombres.get(v, v) for v in vals]
+        items.append(d)
+    return {"items": items}
 
 
 # Registered before ``/demandas/{token}/{demanda_id}`` so these literal segments win.
@@ -266,5 +337,24 @@ def detalle_demanda(token: str, demanda_id: int, response: Response, db: Session
         "caratulado": d.caratulado,
         "fecha_ingreso": d.fecha_ingreso,
         "encontrada_at": d.encontrada_at,
-        "texto_demanda": d.texto_demanda,
+        "procedimiento": d.procedimiento,
+        "materia": d.materia,
+        "documento_codigo": d.documento_codigo,
+        "partes": de.partes_desde_litigantes(d.litigantes),
+        "petitorio": d.petitorio or [],
+        "texto_demanda": de.limpiar_texto(d.texto_demanda),
+        "vista": d.vista_at is not None,
     }
+
+
+@router.post("/demandas/{token}/{demanda_id}/vista", status_code=204)
+def marcar_vista(token: str, demanda_id: int, db: Session = Depends(get_db)):
+    _validate_token(db, token)
+    if db.query(DemandaPublica.id).filter(DemandaPublica.id == demanda_id).first() is None:
+        raise _invalid()
+    # First opener wins: only a NULL ``vista_at`` is written.
+    db.query(DemandaPublica).filter(DemandaPublica.id == demanda_id, DemandaPublica.vista_at.is_(None)).update(
+        {DemandaPublica.vista_at: datetime.utcnow()}, synchronize_session=False
+    )
+    db.commit()
+    return Response(status_code=204, headers=_HEADERS)

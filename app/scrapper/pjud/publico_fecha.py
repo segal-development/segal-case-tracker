@@ -53,6 +53,8 @@ class ModalCausa:
     fecha_ingreso: date | None
     caratulado: str
     tribunal: str
+    procedimiento: str | None = None
+    materia: str | None = None
 
 
 def _text(fragment: str) -> str:
@@ -132,7 +134,11 @@ def parse_modal(html: str) -> ModalCausa:
     car = re.search(
         r"<strong>\s*F\.\s*Ing\.:\s*</strong>[^<]*</td>\s*<td[^>]*>(.*?)</td>", html or "", re.DOTALL
     )
+    proc = re.search(r"<strong>\s*Proc\.:\s*</strong>\s*([^<]*)", html or "")
+    materia = re.search(r"<strong>\s*Materia:\s*</strong>\s*([^<]*)", html or "")
     return ModalCausa(
+        procedimiento=(_text(proc.group(1)) or None) if proc else None,
+        materia=(_text(materia.group(1)) or None) if materia else None,
         rol=_text(rol.group(1)) if rol else "",
         fecha_ingreso=_parse_fecha(fecha.group(1)) if fecha else None,
         caratulado=_text(car.group(1)) if car else "",

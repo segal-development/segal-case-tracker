@@ -74,7 +74,7 @@ def test_create_returns_201_with_the_busqueda_object(client, db, link, catalogo)
     assert r.status_code == 201
     body = r.json()
     assert set(body) == {"id", "desde", "hasta", "tribunales", "estado", "tribunales_total",
-                         "tribunales_revisados", "encontradas", "guardadas", "nuevas", "creada_at", "iniciada_at", "terminada_at"}
+                         "tribunales_revisados", "encontradas", "guardadas", "nuevas", "sin_revisar", "creada_at", "iniciada_at", "terminada_at"}
     assert body["desde"] == "2026-11-01" and body["hasta"] == "2026-11-20"
     assert body["tribunales"] == ["259", "260"]
     assert (body["estado"], body["tribunales_total"], body["tribunales_revisados"]) == ("pendiente", 2, 0)

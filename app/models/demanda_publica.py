@@ -25,3 +25,8 @@ class DemandaPublica(Base):
     texto_demanda = Column(Text, nullable=True)
     litigantes = Column(JSON, nullable=False, default=list)
     encontrada_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    procedimiento = Column(Text, nullable=True)
+    materia = Column(Text, nullable=True)
+    documento_codigo = Column(Text, nullable=True)
+    petitorio = Column(JSON, nullable=True, default=list)
+    vista_at = Column(DateTime, nullable=True)

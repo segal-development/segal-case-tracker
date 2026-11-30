@@ -1,0 +1,128 @@
+"""Pure helpers that structure a public demand (partes, petitorio, clean text). No RUT is ever kept."""
+
+from __future__ import annotations
+
+import re
+
+_SUFIJO_RE = re.compile(
+    r"\s*\((?=[^)]*(?:sin|poder|acredit|amplio|simple|mandato|patrocinio))[^)]*\)\s*$", re.IGNORECASE
+)
+
+
+def _nombre(valor) -> str:
+    nombre = re.sub(r"\s+", " ", str(valor or "")).strip()
+    prev = None
+    while prev != nombre:  # may carry more than one suffix
+        prev = nombre
+        nombre = _SUFIJO_RE.sub("", nombre).strip()
+    return nombre
+
+
+def partes_desde_litigantes(litigantes_json) -> dict:
+    """DTE. → demandantes, AB.DTE/AP.DTE → representantes, DDO. → demandados (names only)."""
+    out: dict = {"demandantes": [], "representantes": [], "demandados": []}
+    if not isinstance(litigantes_json, list):
+        return out
+    for item in litigantes_json:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("participante") or "").strip().upper()
+        nombre = _nombre(item.get("nombre"))
+        if not nombre:
+            continue
+        persona = item.get("persona") or ""
+        base = code.rstrip(".")
+        if base == "DTE":
+            out["demandantes"].append({"nombre": nombre, "persona": persona})
+        elif base in ("AB.DTE", "AP.DTE"):
+            out["representantes"].append({"tipo": base[:2], "nombre": nombre})
+        elif base == "DDO":
+            out["demandados"].append({"nombre": nombre, "persona": persona})
+    return out
+
+
+_ORDINALES = "PRIMER|SEGUNDO|TERCER|CUARTO|QUINTO|SEXTO|S[EÉ]PTIMO|OCTAVO|NOVENO|D[EÉ]CIMO"
+_TITULO_RE = re.compile(
+    rf"(?<![A-Za-zÁÉÍÓÚáéíóú])(EN\s+LO\s+PRINCIPAL|(?:{_ORDINALES})\s+OTROS[IÍ]|EN\s+EL\s+OTROS[IÍ]|OTROS[IÍ])\s*:",
+    re.IGNORECASE,
+)
+_VENTANA = 2000
+
+
+def _titulo_canonico(raw: str) -> str:
+    t = re.sub(r"\s+", " ", raw.strip()).upper()
+    t = t.replace("OTROSI", "OTROSÍ").replace("SEPTIMO", "SÉPTIMO").replace("DECIMO", "DÉCIMO")
+    return t
+
+
+def separar_petitorio(texto) -> list[dict]:
+    """Split the summary block at the top ("EN LO PRINCIPAL: …; PRIMER OTROSÍ: …") into items."""
+    try:
+        if not isinstance(texto, str) or not texto.strip():
+            return []
+        head = texto[:_VENTANA]
+        first = _TITULO_RE.search(head)
+        if first is None or not re.match(r"EN\s+LO\s+PRINCIPAL", first.group(1), re.IGNORECASE):
+            return []
+        rest = head[first.start():]
+        # The summary is often wrapped over several lines (seen in real PJUD PDFs, 30/11).
+        # Keep adding lines while the previous one does not close with a period, or the
+        # next one still carries an OTROSÍ marker; stop at a blank line.
+        lineas = rest.split("\n")
+        tomadas = [lineas[0]]
+        for siguiente in lineas[1:]:
+            if not siguiente.strip():
+                break
+            if tomadas[-1].rstrip().endswith(".") and not _TITULO_RE.search(siguiente):
+                break
+            tomadas.append(siguiente)
+        bloque = "\n".join(tomadas)
+        marcas = list(_TITULO_RE.finditer(bloque))
+        items: list[dict] = []
+        for i, m in enumerate(marcas):
+            fin = marcas[i + 1].start() if i + 1 < len(marcas) else len(bloque)
+            cuerpo = re.sub(r"\s+", " ", bloque[m.end():fin]).strip()
+            cuerpo = re.sub(r"[;\s]+$", "", cuerpo)
+            cuerpo = cuerpo.rstrip(".").strip() if i + 1 == len(marcas) or cuerpo.endswith(".") else cuerpo
+            items.append({"titulo": _titulo_canonico(m.group(1)), "texto": cuerpo})
+        return items
+    except Exception:  # never break a save
+        return []
+
+
+# PJUD stamps this notice on the PDF; in the extracted text it is wrapped over lines.
+_AVISO_RE = re.compile(
+    r"Recuerda\s+que\s+te\s+puedes\s+comunicar\s+con\s+nosotros.{0,200}?"
+    r"Escanea\s+el\s+c[oó]digo(?:\s+y\s+te\s+podremos\s+atender)?[^.]{0,80}\.?",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def limpiar_texto(texto):
+    """Remove the PJUD notice paragraph and trailing whitespace."""
+    if texto is None:
+        return None
+    t = _AVISO_RE.sub("", str(texto))
+    t = "\n".join(line.rstrip() for line in t.splitlines())
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
+
+
+def _linea(patron: str, texto) -> str | None:
+    if not isinstance(texto, str):
+        return None
+    m = re.search(patron, texto, re.IGNORECASE | re.MULTILINE)
+    valor = m.group(1).strip() if m else ""
+    return valor or None
+
+
+def extraer_materia(texto) -> str | None:
+    return _linea(r"^[ \t]*Materia[ \t]*:[ \t]*(.+)$", texto)
+
+
+def extraer_procedimiento(texto) -> str | None:
+    return _linea(r"^[ \t]*Procedimiento[ \t]*:[ \t]*(.+)$", texto)
+
+
+def extraer_documento_codigo(texto) -> str | None:
+    return _linea(r"^[ \t]*C[oó]d(?:igo|\.)?[ \t]+(?:del?[ \t]+)?documento[ \t]*:[ \t]*([A-Za-z0-9][\w\-/.]*)[ \t]*$", texto)
