@@ -50,6 +50,15 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 - **S11 — Big searches.** Marcelo chose "Se completan en varios días (recomendado)": no tribunal limit. The search continues day after day under the daily cap of 150 modal opens; the page shows the progress.
 - **S12 — One at a time.** Marcelo chose "Una búsqueda en curso a la vez (recomendado)". While a search is pending or running, a new one is rejected: 409 `"Ya hay una búsqueda en curso. Espera a que termine."`.
 
+- **S13 — Faster pickup.** Marcelo chose "Revisar cada 5 minutos (recomendado)".
+  - The station checks for a pending search every 5 minutes, independently of the lawyer units, in its own browser.
+  - It keeps the same process-wide PJUD pacing and never runs two public searches at once.
+- **S14 — Reuse what was already consulted.** Marcelo chose "Sí, así (recomendado)" for:
+  1. A tribunal+day fully reviewed and more than 3 days old is closed: a later search reuses the stored result without querying PJUD. More recent days are always queried again.
+  2. Every C causa already reviewed, with or without a lawyer, is recorded and never reopened.
+  3. A causa without a lawyer is re-checked only if more than 7 days have passed since its last review.
+  4. In the results, causas seen for the first time are marked "Nueva".
+
 ## Tasks
 
 | ID | Specs | Route | Commit |
@@ -60,6 +69,17 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 | T3 | S6 (UI) | worker, front: public page + admin link card | front 68b3854 |
 | T4 | S8–S12 (backend) | worker, backend: migration 095, request endpoints, station processor replacing the daily run, tribunal catalogue | |
 | T5 | S8–S12 (UI) | worker, front: search form (date pickers, tribunal multi-select with "Todos"), progress message, results of the search | |
+
+| T6 | S13, S14 (backend) | worker, backend: migration 096 revision cache, 5-min station job, `nueva` flag | |
+| T7 | S14.4 (UI) | worker, front: "Nueva" pill in the results | |
+
+### Cache contract (T6 ↔ T7)
+
+- `GET /api/v1/publico/demandas/{token}?busqueda_id=N` items gain `nueva: bool`. It is true when that search is the first to find the causa: the demanda was stored by it, i.e. `encontrada_at` ≥ the search's `creada_at`.
+- Without `busqueda_id`, `nueva` is false.
+- Migration 096:
+  - `pjud_tribunal_dia_revisado` (tribunal value, fecha, revisado_at, UNIQUE pair): written only when the whole day was processed without hitting the cap.
+  - `pjud_causas_revisadas` (rol, tribunal, tiene_abogado bool, revisada_at, demanda_id nullable FK pjud_demandas_publicas, UNIQUE rol+tribunal).
 
 ### On-request search contract (T4 ↔ T5)
 
@@ -139,4 +159,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - `encontradas` = C causas without a defendant lawyer linked to the search (stored now or before). `guardadas` = only the ones newly stored by it. The page shows `encontradas`.
   - `["todos", "259"]` → 422 "Tribunal no válido: todos".
   - A failed tribunal-catalogue refresh is retried at most once per hour (`_catalogo_fallo_at`), never on every station loop.
+- **L15 (30/11, Marcelo, verbatim):** "Cuando ira a tomar esa solicitud y la hara? ya que igual es una solicitud super corta... entonces tambien me surgen dudas sobre quizas estar consultando cuando se puedan repetir las fechas y los datos.. es decir cachear los datos y para futuras consultas.. mostrar lo nuevo que aparece o algo asi.. para optimizar esto... igual estoy abierto a sugerencias"
+  - Answers: "Revisar cada 5 minutos (recomendado)"; "Sí, así (recomendado)".
+  - The first real search, #1, was created 15:37 (1º Civil Santiago, 01/06/2026) and waited in `pendiente` behind the current lawyer unit.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).

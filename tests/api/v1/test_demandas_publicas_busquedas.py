@@ -74,7 +74,7 @@ def test_create_returns_201_with_the_busqueda_object(client, db, link, catalogo)
     assert r.status_code == 201
     body = r.json()
     assert set(body) == {"id", "desde", "hasta", "tribunales", "estado", "tribunales_total",
-                         "tribunales_revisados", "encontradas", "guardadas", "creada_at", "terminada_at"}
+                         "tribunales_revisados", "encontradas", "guardadas", "nuevas", "creada_at", "terminada_at"}
     assert body["desde"] == "2026-11-01" and body["hasta"] == "2026-11-20"
     assert body["tribunales"] == ["259", "260"]
     assert (body["estado"], body["tribunales_total"], body["tribunales_revisados"]) == ("pendiente", 2, 0)
@@ -209,3 +209,25 @@ def test_list_filters_by_busqueda_id(client, db, link):
     assert body["total"] == 2 and {i["id"] for i in body["items"]} == {ds[0].id, ds[2].id}
     assert client.get(BASE + TOKEN, params={"busqueda_id": 9999}).json()["total"] == 0
     assert client.get(BASE + TOKEN).json()["total"] == 3
+
+
+def test_nuevas_counts_linked_demandas_stored_by_that_search(client, db, link):
+    from datetime import timedelta
+
+    creada = datetime(2026, 11, 30, 10, 0)
+    b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["1"], estado="lista", creada_at=creada)
+    db.add(b)
+    db.flush()
+    for rol, enc, linked in [("C-1", creada + timedelta(minutes=2), True), ("C-2", creada, True),
+                             ("C-3", creada - timedelta(days=1), True), ("C-4", creada + timedelta(minutes=5), False)]:
+        d = DemandaPublica(rol=rol, tribunal="T", caratulado="x", fecha_ingreso=date(2026, 11, 1), litigantes=[], encontrada_at=enc)
+        db.add(d)
+        db.flush()
+        if linked:
+            db.add(BusquedaPublicaDemanda(busqueda_id=b.id, demanda_id=d.id))
+    db.commit()
+    assert client.get(BASE + TOKEN + "/busquedas/actual").json()["nuevas"] == 2
+
+
+def test_nuevas_is_zero_on_a_fresh_search(client, link, catalogo):
+    assert _post(client, tribunales=["259"]).json()["nuevas"] == 0

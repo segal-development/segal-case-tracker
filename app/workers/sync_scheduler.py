@@ -635,6 +635,21 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
         _publico_busy = False
 
 
+async def _publico_busquedas_job() -> None:
+    """APScheduler entry point (every 5 min, station only): its own short-lived session.
+
+    ``_procesar_busquedas_publicas`` keeps ``_publico_busy`` so two runs never overlap.
+    """
+    db = SessionLocal()
+    try:
+        await _procesar_busquedas_publicas(db)
+    finally:
+        db.close()
+
+
+PUBLICO_BUSQUEDAS_INTERVALO_MIN = 5
+
+
 async def _maybe_reiniciar_estacion(db: Session) -> None:
     """Apply a pending admin "soft reset" request (SAFE-FAIL; station process only).
 
@@ -1678,8 +1693,6 @@ async def _run_sync_cycle(timer: CycleTimer):
                 _pm.reset_lawyer(_pm_token)
                 # Sysgal incorporation: after the unit's batch ended, never inside it.
                 await _maybe_run_sysgal_incorporacion(work_db)
-                # Public on-request date searches: between units, never inside one.
-                await _procesar_busquedas_publicas(work_db)
                 # Remote soft reset: the unit's batch is over (also on `continue`), never mid-case.
                 await _maybe_reiniciar_estacion(work_db)
                 work_db.close()
@@ -1758,6 +1771,21 @@ def start_scheduler():
         logger.warning("Scheduler is already running")
         return
     
+    # S13 (registered first: the main sync job stays the last add_job call):
+    # S13: pick up on-request public searches every 5 minutes, independently of the lawyer
+    # units. Only the station (PJUD_SCRAPING_ENABLED) ever opens a PJUD browser.
+    if settings.PJUD_SCRAPING_ENABLED:
+        scheduler.add_job(
+            _publico_busquedas_job,
+            trigger=IntervalTrigger(minutes=PUBLICO_BUSQUEDAS_INTERVALO_MIN),
+            id="publico_busquedas",
+            name="Public on-request PJUD date searches",
+            replace_existing=True,
+            misfire_grace_time=PUBLICO_BUSQUEDAS_INTERVALO_MIN * 60,
+            coalesce=True,
+            max_instances=1,
+        )
+
     # Add the main sync job
     scheduler.add_job(
         sync_all_lawyers,

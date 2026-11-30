@@ -22,6 +22,7 @@ from app.models.busqueda_fecha_run import BusquedaFechaRun
 from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica, BusquedaPublicaDemanda
 from app.models.court import Court
 from app.models.demanda_publica import DemandaPublica
+from app.models.revision_publica import CausaRevisada, TribunalDiaRevisado
 from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
 from app.services.pdf_text import extraer_texto_pdf
@@ -31,6 +32,8 @@ logger = logging.getLogger(__name__)
 _LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day}
 CORTE_TODOS = "0"  # PJUD "Todos": the corte is always all of them (S10)
 CATALOGO_MAX_EDAD = timedelta(days=7)
+DIAS_CERRADO = 3  # a tribunal+day older than this (Chile days) and fully reviewed is served from the DB
+RECHEQUEO_SIN_ABOGADO = timedelta(days=7)  # a causa without lawyer is reopened only after this
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")  # JWT-like detalle token
 
@@ -91,29 +94,6 @@ def _registrar_detalle(db: Session, hoy: date) -> None:
     db.commit()
 
 
-def _descartes_run(db: Session, b: BusquedaPublica) -> BusquedaFechaRun:
-    """Per-search memo of causas already opened and rejected (a defendant lawyer), so a search
-    resumed on a later day never spends the daily cap re-opening them."""
-    corte = f"busqueda:{b.id}"
-    run = db.query(BusquedaFechaRun).filter_by(fecha=b.desde, corte=corte).one_or_none()
-    if run is None:
-        run = BusquedaFechaRun(fecha=b.desde, corte=corte, status="done", contadores={}, started_at=datetime.utcnow())
-        db.add(run)
-        db.flush()
-    return run
-
-
-def _descartada(run: BusquedaFechaRun, fila) -> bool:
-    return f"{fila.rol}|{fila.tribunal}" in ((run.contadores or {}).get("descartadas") or [])
-
-
-def _descartar(db: Session, run: BusquedaFechaRun, fila) -> None:
-    lista = list((run.contadores or {}).get("descartadas") or [])
-    lista.append(f"{fila.rol}|{fila.tribunal}")
-    run.contadores = {**(run.contadores or {}), "descartadas": lista}
-    db.commit()
-
-
 # --- tribunal catalogue (S10) ------------------------------------------------------------------
 def catalogo_vencido(db: Session, ahora: datetime | None = None) -> bool:
     """True when the catalogue is empty or its newest row is older than 7 days."""
@@ -164,23 +144,103 @@ def _vincular(db: Session, b: BusquedaPublica, demanda_id: int) -> None:
     b.encontradas = db.query(BusquedaPublicaDemanda).filter_by(busqueda_id=b.id).count()
 
 
-async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, cap: list[int]) -> bool:
-    """Search one tribunal for the whole range. Returns False when the daily cap left rows pending.
+def _dias(desde: date, hasta: date) -> list[date]:
+    return [desde + timedelta(days=i) for i in range((hasta - desde).days + 1)]
 
-    Raises when the search itself fails. ``cap`` is a one-item list with the opens left today.
+
+def _tramos(dias: list[date]) -> list[tuple[date, date]]:
+    """Contiguous runs of (sorted) days as (first, last)."""
+    out: list[tuple[date, date]] = []
+    for d in dias:
+        if out and d - out[-1][1] == timedelta(days=1):
+            out[-1] = (out[-1][0], d)
+        else:
+            out.append((d, d))
+    return out
+
+
+def _servir_desde_cache(db: Session, b: BusquedaPublica, trib: str, nombre: str | None, hoy: date) -> list[date]:
+    """Link the stored causas of closed (reviewed, older than 3 days) days; return the days served.
+
+    Needs the tribunal name (the stored causas carry the name, not the PJUD value): without it
+    nothing is served and PJUD is queried.
     """
-    filas = await driver.buscar(CORTE_TODOS, trib, b.desde, b.hasta)
-    memo = _descartes_run(db, b)
+    if not nombre:
+        return []
+    candidatos = [d for d in _dias(b.desde, b.hasta) if (hoy - d).days > DIAS_CERRADO]
+    if not candidatos:
+        return []
+    revisados = {
+        f
+        for (f,) in db.query(TribunalDiaRevisado.fecha).filter(
+            TribunalDiaRevisado.tribunal_value == trib, TribunalDiaRevisado.fecha.in_(candidatos)
+        )
+    }
+    if not revisados:
+        return []
+    ids = (
+        db.query(DemandaPublica.id)
+        .outerjoin(
+            CausaRevisada,
+            (CausaRevisada.rol == DemandaPublica.rol) & (CausaRevisada.tribunal == DemandaPublica.tribunal),
+        )
+        .filter(
+            func.lower(func.trim(DemandaPublica.tribunal)) == nombre.strip().lower(),
+            DemandaPublica.fecha_ingreso.in_(revisados),
+            (CausaRevisada.id.is_(None)) | (CausaRevisada.tiene_abogado.is_(False)),
+        )
+        .all()
+    )
+    for (demanda_id,) in ids:
+        _vincular(db, b, demanda_id)
+    db.commit()
+    return sorted(revisados)
+
+
+def _upsert_revision(db: Session, fila, *, tiene_abogado: bool, demanda_id: int | None, at: datetime | None = None) -> None:
+    rev = db.query(CausaRevisada).filter_by(rol=fila.rol, tribunal=fila.tribunal).one_or_none()
+    if rev is None:
+        rev = CausaRevisada(rol=fila.rol, tribunal=fila.tribunal)
+        db.add(rev)
+    rev.tiene_abogado = tiene_abogado
+    rev.revisada_at = at or datetime.utcnow()
+    rev.demanda_id = demanda_id
+
+
+def _marcar_dias(db: Session, trib: str, dias: list[date]) -> None:
+    ahora = datetime.utcnow()
+    existentes = {
+        r.fecha: r
+        for r in db.query(TribunalDiaRevisado).filter(
+            TribunalDiaRevisado.tribunal_value == trib, TribunalDiaRevisado.fecha.in_(dias)
+        )
+    }
+    for d in dias:
+        if d in existentes:
+            existentes[d].revisado_at = ahora
+        else:
+            db.add(TribunalDiaRevisado(tribunal_value=trib, fecha=d, revisado_at=ahora))
+    db.commit()
+
+
+async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts: dict, hoy: date, cap: list[int]) -> bool:
+    """Handle the C rows of one PJUD answer. Returns False when the cap left rows pending."""
     pendiente = False
     for fila in filas:
-        if fila.fecha is None or not (b.desde <= fila.fecha <= b.hasta) or not pf.solo_civiles([fila]):
+        if fila.fecha is None or not (desde <= fila.fecha <= hasta) or not pf.solo_civiles([fila]):
+            continue
+        rev = db.query(CausaRevisada).filter_by(rol=fila.rol, tribunal=fila.tribunal).one_or_none()
+        if rev is not None and rev.tiene_abogado:
             continue
         existente = db.query(DemandaPublica.id).filter_by(rol=fila.rol, tribunal=fila.tribunal).first()
-        if existente is not None:
+        if rev is None and existente is not None:  # stored before the revision cache existed
             _vincular(db, b, existente[0])
+            _upsert_revision(db, fila, tiene_abogado=False, demanda_id=existente[0], at=None)
             db.commit()
             continue
-        if _descartada(memo, fila):
+        if rev is not None and rev.demanda_id is not None and datetime.utcnow() - rev.revisada_at <= RECHEQUEO_SIN_ABOGADO:
+            _vincular(db, b, rev.demanda_id)
+            db.commit()
             continue
         if cap[0] <= 0:
             pendiente = True
@@ -191,7 +251,13 @@ async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, ca
             html = await driver.abrir_detalle(fila)
             litigantes = pf.parse_litigantes(html)
             if not pf.sin_abogado_demandado(litigantes):
-                _descartar(db, memo, fila)
+                _upsert_revision(db, fila, tiene_abogado=True, demanda_id=None)
+                db.commit()
+                continue
+            if existente is not None:  # rechecked after 7 days: still no lawyer
+                _vincular(db, b, existente[0])
+                _upsert_revision(db, fila, tiene_abogado=False, demanda_id=existente[0])
+                db.commit()
                 continue
             modal = pf.parse_modal(html)
             texto = await _leer_texto(driver, pf.extraer_valor_demanda(html))
@@ -209,6 +275,7 @@ async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, ca
             db.add(d)
             db.flush()
             _vincular(db, b, d.id)
+            _upsert_revision(db, fila, tiene_abogado=False, demanda_id=d.id)
             b.guardadas += 1
         except IntegrityError:
             db.rollback()  # stored concurrently: same causa, never twice
@@ -222,6 +289,26 @@ async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, ca
             logger.exception("Publico fecha: row failed (%s)", fila.rol)
         db.commit()
     return not pendiente
+
+
+async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, cap: list[int]) -> bool:
+    """Search one tribunal over the days not already closed in the cache.
+
+    Returns False when the daily cap left rows pending. Raises when the search itself fails.
+    Only when every queried day was fully processed are those days marked as reviewed.
+    ``cap`` is a one-item list with the opens left today.
+    """
+    nombre = db.query(TribunalPublico.nombre).filter_by(value=trib).scalar()
+    servidos = set(_servir_desde_cache(db, b, trib, nombre, hoy))
+    faltan = [d for d in _dias(b.desde, b.hasta) if d not in servidos]
+    completo = True
+    for desde, hasta in _tramos(faltan):
+        filas = await driver.buscar(CORTE_TODOS, trib, desde, hasta)
+        if not await _procesar_filas(db, driver, b, filas, desde, hasta, courts, hoy, cap):
+            completo = False
+    if completo and faltan:
+        _marcar_dias(db, trib, faltan)
+    return completo
 
 
 async def procesar_busqueda(db: Session, driver, b: BusquedaPublica, *, hoy: date | None = None) -> dict:
