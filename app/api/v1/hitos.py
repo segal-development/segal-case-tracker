@@ -363,7 +363,10 @@ _PROCURADOR_CREATED_BY = ("procurador", "Procurador (link genérico)")
 # paid on the evidence it had, so it is frozen.
 _EVIDENCIA_ESTADOS = (HITO_PENDIENTE, HITO_SUGERIDO, HITO_RECHAZADO)
 _EVIDENCE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "application/pdf": "pdf"}
-_PUBLIC_LIST_LIMIT = 100
+# One lawyer's hitos of ONE month. It was 100, and a lawyer reached it (30/11): the page sums
+# its totals and builds its Excel from this list, so it must hold the whole month. Kept as a
+# safety bound only; the page warns if it is ever reached.
+_PUBLIC_LIST_LIMIT = 1000
 _PERIODO_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")  # strict YYYY-MM for the public list
 _PERIODO_INVALIDO_DETAIL = "Período inválido, usa YYYY-MM"
 _CHILE_TZ = ZoneInfo("America/Santiago")
@@ -1203,7 +1206,7 @@ async def public_list_hitos(
     db: Session = Depends(get_db),
 ):
     """PUBLIC (no auth). The token's lawyer's own hitos for ONE month (by
-    ``fecha_hito``), newest first (max 100). ``periodo`` is a strict ``YYYY-MM``;
+    ``fecha_hito``), newest first (max ``_PUBLIC_LIST_LIMIT``). ``periodo`` is a strict ``YYYY-MM``;
     omitted = the current month in America/Santiago."""
     lawyer = _lawyer_by_token(db, token)
     if periodo is None:

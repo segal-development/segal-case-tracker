@@ -351,6 +351,32 @@ def test_public_list_defaults_to_current_month_own_newest_first(client, db, toda
     assert items[0]["valor_bruto"] == 8077
 
 
+def test_public_list_returns_more_than_100_hitos_of_the_month(client, db, today_2026_07, lawyer, tipo):
+    """A lawyer passed 100 hitos in a month (30/11): the page and its totals need all of them."""
+    db.add_all([
+        Hito(lawyer_id=lawyer.id, hito_tipo_id=tipo.id, valor_bruto=2423,
+             fecha_hito=date(2026, 7, 1 + i % 28), estado=HITO_APROBADO)
+        for i in range(150)
+    ])
+    db.commit()
+    r = client.get(_public(lawyer.hito_form_token, "/hitos"))
+    assert r.status_code == 200
+    assert len(r.json()) == 150
+    assert sum(x["valor_bruto"] for x in r.json()) == 150 * 2423
+
+
+def test_public_list_is_still_bounded(client, db, today_2026_07, lawyer, tipo, monkeypatch):
+    monkeypatch.setattr(hitos_api, "_PUBLIC_LIST_LIMIT", 3)
+    db.add_all([
+        Hito(lawyer_id=lawyer.id, hito_tipo_id=tipo.id, valor_bruto=1,
+             fecha_hito=date(2026, 7, 1 + i), estado=HITO_PENDIENTE)
+        for i in range(5)
+    ])
+    db.commit()
+    r = client.get(_public(lawyer.hito_form_token, "/hitos"))
+    assert [x["fecha_hito"] for x in r.json()] == ["2026-07-05", "2026-07-04", "2026-07-03"]
+
+
 def test_public_list_default_uses_santiago_date(client, db, monkeypatch, lawyer, tipo):
     """The default month comes from _today_santiago (America/Santiago), not the server clock."""
     _seed_months(db, lawyer, tipo)
