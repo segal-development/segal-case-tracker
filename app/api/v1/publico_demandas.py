@@ -90,6 +90,9 @@ def listar_demandas(
                 DemandaPublica.tribunal.ilike(like),
             )
         )
+    creada_at = None
+    if busqueda_id is not None:
+        creada_at = db.query(BusquedaPublica.creada_at).filter(BusquedaPublica.id == busqueda_id).scalar()
     total = query.count()
     rows = (
         query.order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.id.desc())
@@ -107,6 +110,7 @@ def listar_demandas(
                 "fecha_ingreso": d.fecha_ingreso,
                 "encontrada_at": d.encontrada_at,
                 "tiene_texto": bool(d.texto_demanda),
+                "nueva": creada_at is not None and d.encontrada_at is not None and d.encontrada_at >= creada_at,
             }
             for d in rows
         ],
@@ -134,7 +138,18 @@ def _unprocessable(detail: str) -> HTTPException:
     return HTTPException(status_code=422, detail=detail, headers=_HEADERS)
 
 
-def _busqueda_out(b: BusquedaPublica) -> dict:
+def _nuevas(db: Session, b: BusquedaPublica) -> int:
+    """Demandas linked to the search that it stored itself (same rule as the item ``nueva``)."""
+    return (
+        db.query(func.count(DemandaPublica.id))
+        .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
+        .filter(BusquedaPublicaDemanda.busqueda_id == b.id, DemandaPublica.encontrada_at >= b.creada_at)
+        .scalar()
+        or 0
+    )
+
+
+def _busqueda_out(db: Session, b: BusquedaPublica) -> dict:
     return {
         "id": b.id,
         "desde": b.desde,
@@ -145,6 +160,7 @@ def _busqueda_out(b: BusquedaPublica) -> dict:
         "tribunales_revisados": b.tribunales_revisados,
         "encontradas": b.encontradas,
         "guardadas": b.guardadas,
+        "nuevas": _nuevas(db, b),
         "creada_at": b.creada_at,
         "terminada_at": b.terminada_at,
     }
@@ -194,7 +210,7 @@ def crear_busqueda(token: str, body: BusquedaIn, response: Response, db: Session
     db.add(b)
     db.commit()
     db.refresh(b)
-    return _busqueda_out(b)
+    return _busqueda_out(db, b)
 
 
 @router.get("/demandas/{token}/busquedas/actual")
@@ -202,7 +218,7 @@ def busqueda_actual(token: str, response: Response, db: Session = Depends(get_db
     _no_index(response)
     _validate_token(db, token)
     b = db.query(BusquedaPublica).order_by(BusquedaPublica.id.desc()).first()
-    return _busqueda_out(b) if b is not None else None
+    return _busqueda_out(db, b) if b is not None else None
 
 
 @router.get("/demandas/{token}/{demanda_id}")

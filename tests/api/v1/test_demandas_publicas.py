@@ -51,7 +51,7 @@ def test_list_shape_ordering_and_headers(client, db, link):
     assert [i["id"] for i in body["items"]] == [b.id, c.id, a.id]
     item = body["items"][0]
     assert set(item) == {"id", "rol", "tribunal", "caratulado", "fecha_ingreso",
-                         "encontrada_at", "tiene_texto"}
+                         "encontrada_at", "tiene_texto", "nueva"}
     assert item["fecha_ingreso"] == "2026-03-05"
     assert item["tiene_texto"] is False and body["items"][1]["tiene_texto"] is True
     assert "texto_demanda" not in item

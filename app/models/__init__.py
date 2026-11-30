@@ -60,6 +60,7 @@ from app.models.busqueda_fecha_run import BusquedaFechaRun
 from app.models.public_link_token import PublicLinkToken
 from app.models.busqueda_publica import BusquedaPublica, BusquedaPublicaDemanda
 from app.models.tribunal_publico import TribunalPublico
+from app.models.revision_publica import CausaRevisada, TribunalDiaRevisado
 
 __all__ = [
     "Lawyer",

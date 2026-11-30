@@ -277,3 +277,80 @@ async def test_run_refreshes_catalogue_then_processes_oldest_search(db):
     assert calls == ["scraper", "open", ("listar", "0"), ("buscar", "0", "1"), "stop"]
     assert stats["catalogo"] == 1
     assert db.query(BusquedaPublica).one().estado == "lista"
+
+
+# --- S13: its own 5-minute station job ---------------------------------------------------------
+def _start_with_fake_scheduler(monkeypatch):
+    from unittest.mock import MagicMock
+
+    fake = MagicMock(running=False)
+    monkeypatch.setattr(ss, "_scheduler", fake)
+    ss.start_scheduler()
+    return {c.kwargs["id"]: c for c in fake.add_job.call_args_list}
+
+
+def test_job_is_registered_every_5_minutes_in_the_station(monkeypatch):
+    from datetime import timedelta
+
+    jobs = _start_with_fake_scheduler(monkeypatch)
+    call = jobs["publico_busquedas"]
+    assert call.args[0] is ss._publico_busquedas_job
+    assert call.kwargs["trigger"].interval == timedelta(minutes=5)
+    assert call.kwargs["max_instances"] == 1 and call.kwargs["coalesce"] is True
+    assert call.kwargs["replace_existing"] is True
+    assert "sync_all_lawyers" in jobs
+
+
+def test_job_is_not_registered_when_scraping_is_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "PJUD_SCRAPING_ENABLED", False)
+    jobs = _start_with_fake_scheduler(monkeypatch)
+    assert "publico_busquedas" not in jobs and "sync_all_lawyers" in jobs
+
+
+@pytest.mark.asyncio
+async def test_job_runs_the_hook_with_its_own_short_lived_session(monkeypatch):
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    hook = AsyncMock()
+    monkeypatch.setattr(ss, "SessionLocal", lambda: session)
+    monkeypatch.setattr(ss, "_procesar_busquedas_publicas", hook)
+    await ss._publico_busquedas_job()
+    hook.assert_awaited_once_with(session)
+    session.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_job_closes_its_session_even_when_the_hook_raises(monkeypatch):
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    monkeypatch.setattr(ss, "SessionLocal", lambda: session)
+    monkeypatch.setattr(ss, "_procesar_busquedas_publicas", AsyncMock(side_effect=RuntimeError("x")))
+    with pytest.raises(RuntimeError):
+        await ss._publico_busquedas_job()
+    session.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_job_does_not_overlap_a_running_search(db, monkeypatch):
+    from unittest.mock import MagicMock
+
+    _pendiente(db)
+    monkeypatch.setattr(ss, "SessionLocal", lambda: db)
+    monkeypatch.setattr(ss, "_publico_busy", True)
+    run = AsyncMock(return_value={})
+    with patch.object(ss, "_chile_now", return_value=NOW), \
+         patch.object(ss, "egress_allowed", return_value=(True, "1.1.1.1", "allowed")), \
+         patch.object(ss, "_run_publico_busqueda", run), \
+         patch.object(db, "close", MagicMock()):
+        await ss._publico_busquedas_job()
+    run.assert_not_called()
+
+
+def test_the_lawyer_loop_no_longer_runs_the_public_searches():
+    import inspect
+
+    src = inspect.getsource(ss)
+    assert src.count("_procesar_busquedas_publicas(") == 2  # its definition + the job's only call
+    assert "_publico_busquedas_job" in src
