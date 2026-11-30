@@ -66,6 +66,37 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - The demand text is cut at 32,000 characters to fit an Excel cell.
   - Available when the search is lista. While en_curso, the button exports what was found so far.
 
+- **S17 — Redesigned page (handoff `design_handoff_causas_y_seguimiento`, Pantalla 1).** Implement `Causas nuevas sin abogado.dc.html` and the README, copied to the front repo `odd/design/causas-y-seguimiento/`, with the project's components and conventions:
+  - Two blocks: "Consultar al Poder Judicial" and "Resultados". The search status becomes a status line at the foot of the consult block: "Búsqueda del … lista: N causas sin abogado, M sin revisar".
+  - Same-style labelled date inputs.
+  - Full carátula, wrapped.
+  - Dark primary button.
+  - Pagination: "Mostrando X–Y de N"; page size 10/25/50; Anterior/Siguiente; page numbers (first, last, current ± 1, "…"; current page dark). Any filter, search, date or size change resets to page 1. The header "N causas" counts the filtered total.
+  - Tokens and fonts as in the README.
+- **S18 — Nueva / Vista, shared.** Marcelo chose "Compartida (recomendado)".
+  - A causa is "Nueva" until anyone opens its demand ("Ver demanda"); after that it is "Vista" for everyone.
+  - Segmented filter: Todas / Nuevas / Vistas, each with its count.
+- **S19 — Structured demand viewer.** Marcelo chose "Separarlo al guardar (recomendado)" and "Sin RUT (recomendado)".
+  - Modal with a fixed header: ROL (mono), tribunal, carátula, "Copiar texto", "Cerrar". The body scrolls.
+  - Data grid: procedimiento, materia, ingreso, código del documento.
+  - Partes in two columns:
+    - demandante(s) with their representantes and abogados (AP./AB. DTE), without RUT;
+    - demandado(s) marked "Sin abogado registrado".
+  - "Qué solicita": the petitorio as a list ("EN LO PRINCIPAL" and each otrosí with its text).
+  - "Texto de la demanda": paragraphs, line-height 1.65, max 72ch, without the PJUD notice ("Recuerda que te puedes comunicar con nosotros… Escanea el código…").
+  - "Copiar texto" copies partes + petitorio + texto; a blocked clipboard never breaks the page.
+  - `role="dialog"`, `aria-modal`, `aria-labelledby`. The backdrop is a real button. Escape closes, and focus returns to the "Ver demanda" that opened the modal.
+
+- **S20 — Saved searches** (README item 6, handoff updated 30/11 17:17). A block between the consult form and the results.
+  - Every search is kept with its results and what was already reviewed. It is shared, since the page has no users.
+  - Each row: ingreso range (mono), tribunales (names, or "Todos los tribunales"), when it ran, how many causas it brought, how many are still unreviewed ("Todas revisadas" when 0).
+  - "Ver resultados" loads that search into the table: page 1, filters cleared. The one being viewed is marked "VIENDO" on a grey background.
+  - "Repetir búsqueda" posts a new search with the same range and tribunales, loads those values into the form, and creates a new entry; older ones are kept. The S12 one-at-a-time 409 still applies.
+  - Newest first; 4 shown; "Ver todas (N)" / "Ver menos".
+  - The "Resultados" header and the consult status line always say which search is shown: "Viendo la búsqueda del … al … (ejecutada …)".
+  - "Buscar" is disabled, with a message, when a date is missing or "Desde" is after "Hasta".
+  - No delete and no expiry for now (the design leaves both open).
+
 ## Tasks
 
 | ID | Specs | Route | Commit |
@@ -82,6 +113,30 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 | T8 | S15, S16 (backend) | worker, backend: `iniciada_at` on the search object; `GET /api/v1/publico/demandas/{token}/export?busqueda_id=N` → `{ items: [{ fecha_ingreso, rol, tribunal, caratulado, nueva, texto_demanda }] }`, every item of that search, no paging, ordered by fecha_ingreso desc then rol; same token/404/noindex/no-store rules; route allow-listed in `PROCURADOR_ALLOWED` | |
 | T9 | S15, S16 (UI) | worker, front: progress card + partial results + Excel button (existing `exportRowsToExcel`) | |
+
+| T10 | S17–S19 (backend) | worker, backend: migration 097, station parse, backfill script, API contract below | |
+| T11 | S17–S19 (UI) | worker, front: redesign per the handoff | |
+
+### Visor contract (T10 ↔ T11)
+
+- Migration 097 adds to `pjud_demandas_publicas`: `procedimiento`, `materia`, `documento_codigo` (text, nullable), `petitorio` (JSON list of `{titulo, texto}`), `vista_at` (timestamp, nullable).
+- `GET /api/v1/publico/demandas/{token}`:
+  - Items gain `vista: bool`.
+  - New optional `estado=nuevas|vistas` filter (nuevas = `vista_at` null).
+  - The response gains `conteos: {todas, nuevas, vistas}`. The counts apply every other filter except `estado`.
+  - `per_page` accepts 10, 25 and 50.
+  - `total` = filtered total.
+- `GET /api/v1/publico/demandas/{token}/{id}` gains:
+  - `procedimiento`, `materia`, `documento_codigo`, `fecha_ingreso`;
+  - `partes: {demandantes: [{nombre, persona}], representantes: [{tipo: "AB"|"AP", nombre}], demandados: [{nombre, persona}]}`, derived from the stored litigantes (DTE. / AB.DTE / AP.DTE / DDO.), never with RUT;
+  - `petitorio: [{titulo, texto}]`;
+  - `texto_demanda` without the PJUD notice;
+  - `vista: bool`.
+- `POST /api/v1/publico/demandas/{token}/{id}/vista` → 204. It sets `vista_at` only if null, so the first opener wins. Same token, 404 and headers rules. Allow-listed in `PROCURADOR_ALLOWED`.
+- The search object gains `sin_revisar` = linked causas with `vista_at` null.
+- Station: the modal parse also stores `Proc.` → procedimiento. Materia and documento_codigo come from the modal or the demand text when present, else null. The petitorio is split from the demand text at save time.
+- `GET /api/v1/publico/demandas/{token}/busquedas` → `{ items: [busqueda objects + `tribunales_nombres: [str]` (from the catalogue; `["Todos los tribunales"]` for todos)] }`, newest first, all of them (no delete). Same token, 404 and headers rules; allow-listed.
+- `scripts/backfill_demandas_estructura.py --dry-run|--apply`: fills procedimiento/materia/petitorio and cleans the text for the existing rows from what is stored, with no PJUD call.
 
 ### Cache contract (T6 ↔ T7)
 
@@ -174,4 +229,8 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - The first real search, #1, was created 15:37 (1º Civil Santiago, 01/06/2026) and waited in `pendiente` behind the current lawyer unit.
 - **L16 (30/11 16:53, Marcelo, verbatim):** "PERO ENTONCES MEJOREMOS ESTA PANTALLA Y PONGAMOS ALGO QUE ESTA CARGANDO Y TODA ESA MIERDA : [captura 4.52.20 p.m.] TAMBIEN QUIERO SABER SI ESA BUSQUEDA DE DATOS SE PODRA EXPORTAR A EXCEL CUANDO TERMINE"
   - Context: search #1 started 16:42, after Marcelo ran Segal-Worker-Restart by hand. The remote reset does NOT update the code; only the 04:00 Segal-Worker-Restart task does.
+- **L17 (30/11, Marcelo, verbatim):** "MIRA AQUI TENGO UN NUEVO DISENIO PARA ESTA PAGINA QUE CONSTRUIMOS : /Users/marcelo/Downloads/design_handoff_causas_y_seguimiento/README.md"
+  - Answers: "Separarlo al guardar (recomendado)"; "Sin RUT (recomendado)"; "Compartida (recomendado)".
+  - Screens 2 (Seguimiento prioritario) and 3 (Tarjeta de causa) come after screen 1.
+- **L18 (30/11 17:29, Marcelo, verbatim):** "MIRA AAQUI TENGO ESTE NUEVO DISENIO DE UNAS COSAS : /Users/marcelo/Downloads/design_handoff_causas_y_seguimiento/README.md" → the README added item 6, "Búsquedas guardadas" (S20), and the screen 1 .dc.html changed; screens 2 and 3 are unchanged.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).

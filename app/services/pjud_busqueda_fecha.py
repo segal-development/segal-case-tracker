@@ -25,6 +25,7 @@ from app.models.demanda_publica import DemandaPublica
 from app.models.revision_publica import CausaRevisada, TribunalDiaRevisado
 from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
+from app.services import demanda_estructura as de
 from app.services.pdf_text import extraer_texto_pdf
 
 logger = logging.getLogger(__name__)
@@ -262,13 +263,17 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
             modal = pf.parse_modal(html)
             texto = await _leer_texto(driver, pf.extraer_valor_demanda(html))
             d = DemandaPublica(
+                procedimiento=modal.procedimiento,
+                materia=modal.materia or de.extraer_materia(texto),
+                documento_codigo=de.extraer_documento_codigo(texto),
+                petitorio=de.separar_petitorio(texto),
                 rol=fila.rol,
                 tribunal=fila.tribunal,
                 court_id=courts.get(fila.tribunal.strip().lower()),
                 corte=pf.CORTES.get(CORTE_TODOS, "Todas las cortes"),
                 caratulado=modal.caratulado or fila.caratulado,
                 fecha_ingreso=fila.fecha,
-                texto_demanda=texto,
+                texto_demanda=de.limpiar_texto(texto) or None,
                 litigantes=_litigantes_json(litigantes),
                 encontrada_at=datetime.utcnow(),
             )

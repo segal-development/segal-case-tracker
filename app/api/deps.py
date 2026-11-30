@@ -468,8 +468,10 @@ PROCURADOR_ALLOWED = frozenset(
         # public secret-link pages (no login; the token is the guard)
         ("GET", "/publico/demandas/{token}"),
         ("GET", "/publico/demandas/{token}/{demanda_id}"),
+        ("POST", "/publico/demandas/{token}/{demanda_id}/vista"),
         ("GET", "/publico/demandas/{token}/tribunales"),
         ("POST", "/publico/demandas/{token}/busquedas"),
+        ("GET", "/publico/demandas/{token}/busquedas"),
         ("GET", "/publico/demandas/{token}/busquedas/actual"),
         ("GET", "/publico/demandas/{token}/export"),
     }
