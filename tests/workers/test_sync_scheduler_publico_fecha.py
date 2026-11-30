@@ -1,4 +1,4 @@
-"""Scheduler hook for the daily PJUD public "Búsqueda por Fecha"."""
+"""Station-loop hook for the on-request PJUD public "Búsqueda por Fecha" (S8-S12)."""
 
 from datetime import date, datetime
 from unittest.mock import AsyncMock, patch
@@ -6,45 +6,55 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from app.config import settings
-from app.models.busqueda_fecha_run import BusquedaFechaRun
+from app.models.busqueda_publica import BusquedaPublica
+from app.models.tribunal_publico import TribunalPublico
 from app.workers import sync_scheduler as ss
 
-WED = datetime(2026, 11, 25, 9, 0)  # Wednesday
+NOW = datetime(2026, 11, 25, 9, 0)
 
 
 @pytest.fixture(autouse=True)
 def _reset(monkeypatch):
-    monkeypatch.setattr(ss, "_last_publico_fecha_day", None, raising=False)
+    monkeypatch.setattr(ss, "_publico_busy", False, raising=False)
+    monkeypatch.setattr(ss, "_catalogo_fallo_at", None, raising=False)
     monkeypatch.setattr(settings, "PUBLICO_FECHA_ENABLED", True, raising=False)
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_AFTER_HOUR", 7, raising=False)
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_CORTES", "90,91", raising=False)
     monkeypatch.setattr(settings, "PJUD_SCRAPING_ENABLED", True)
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 150, raising=False)
 
 
-async def _hook(db, now=WED, egress=(True, "9.9.9.9", "allowed")):
+def _pendiente(db):
+    db.add(BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["1"], estado="pendiente"))
+    db.commit()
+
+
+def _catalogo(db, at=None):
+    db.add(TribunalPublico(value="1", nombre="A", actualizado_at=at or datetime.utcnow()))
+    db.commit()
+
+
+async def _hook(db, now=NOW, egress=(True, "9.9.9.9", "allowed")):
     run = AsyncMock(return_value={})
     with patch.object(ss, "_chile_now", return_value=now), \
          patch.object(ss, "egress_allowed", return_value=egress) as eg, \
-         patch.object(ss, "_run_publico_fecha", run):
-        await ss._maybe_run_publico_fecha(db)
+         patch.object(ss, "_run_publico_busqueda", run):
+        await ss._procesar_busquedas_publicas(db)
     return run, eg
-
-
-def _done(db, fecha, corte):
-    db.add(BusquedaFechaRun(fecha=fecha, corte=corte, status="done", started_at=datetime(2026, 1, 1)))
-    db.commit()
 
 
 def test_defaults():
     f = settings.model_fields
     assert f["PUBLICO_FECHA_ENABLED"].default is False
-    assert f["PUBLICO_FECHA_AFTER_HOUR"].default == 7
-    assert f["PUBLICO_FECHA_CORTES"].default == "90,91"
     assert f["PUBLICO_FECHA_MAX_DETALLES"].default == 150
+    assert "PUBLICO_FECHA_AFTER_HOUR" not in f and "PUBLICO_FECHA_CORTES" not in f
+
+
+def test_no_automatic_daily_run_remains():
+    assert not hasattr(ss, "_maybe_run_publico_fecha") and not hasattr(ss, "_publico_fecha_ranges")
 
 
 @pytest.mark.asyncio
 async def test_disabled_does_nothing(db, monkeypatch):
+    _pendiente(db)
     monkeypatch.setattr(settings, "PUBLICO_FECHA_ENABLED", False)
     run, eg = await _hook(db)
     run.assert_not_called()
@@ -53,6 +63,7 @@ async def test_disabled_does_nothing(db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_scraping_off_does_nothing(db, monkeypatch):
+    _pendiente(db)
     monkeypatch.setattr(settings, "PJUD_SCRAPING_ENABLED", False)
     run, eg = await _hook(db)
     run.assert_not_called()
@@ -61,117 +72,208 @@ async def test_scraping_off_does_nothing(db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_egress_refused_does_not_run(db):
+    _pendiente(db)
     run, _ = await _hook(db, egress=(False, "1.2.3.4", "forbidden"))
     run.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_waits_until_after_hour(db):
-    run, _ = await _hook(db, now=datetime(2026, 11, 25, 6, 59))
-    run.assert_not_called()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("hh,mm", [(3, 30), (4, 0), (4, 29)])
-async def test_restart_window_skips(db, monkeypatch, hh, mm):
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_AFTER_HOUR", 0)
+async def test_restart_window_skips(db, hh, mm):
+    _pendiente(db)
     run, eg = await _hook(db, now=datetime(2026, 11, 25, hh, mm))
     run.assert_not_called()
     eg.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_first_run_searches_yesterday_only_per_corte(db):
-    run, _ = await _hook(db)
-    calls = [(c.args[1:]) for c in run.await_args_list]
-    y = date(2026, 11, 24)
-    assert calls == [(y, y, ["90"]), (y, y, ["91"])]
+@pytest.mark.parametrize("hh,mm", [(3, 29), (4, 30)])
+async def test_window_edges_are_open(db, hh, mm):
+    _pendiente(db)
+    run, _ = await _hook(db, now=datetime(2026, 11, 25, hh, mm))
+    run.assert_awaited_once()
 
 
-def _calls(run):
-    return [(c.args[1], c.args[2], c.args[3]) for c in run.await_args_list]
+@pytest.mark.asyncio
+async def test_pending_search_runs_at_any_hour(db):
+    _pendiente(db)
+    _catalogo(db)
+    run, _ = await _hook(db, now=datetime(2026, 11, 25, 5, 0))
+    run.assert_awaited_once()
 
 
-def _run_row(db, fecha, corte, status):
-    db.add(BusquedaFechaRun(fecha=fecha, corte=corte, status=status, started_at=datetime(2026, 1, 1)))
+@pytest.mark.asyncio
+async def test_nothing_to_do_opens_no_browser_nor_checks_egress(db):
+    _catalogo(db)  # fresh catalogue, empty queue
+    run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_finished_searches_do_not_trigger_a_run(db):
+    _catalogo(db)
+    db.add(BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["1"], estado="lista"))
     db.commit()
-
-
-@pytest.mark.asyncio
-async def test_weekend_catch_up_range_after_last_done_day(db):
-    monday = datetime(2026, 11, 23, 9, 0)
-    _done(db, date(2026, 11, 20), "90")  # Friday done (first run ever for 90)
-    _done(db, date(2026, 11, 22), "91")  # Sunday done (first run ever for 91)
-    run, _ = await _hook(db, now=monday)
-    assert _calls(run) == [(date(2026, 11, 21), date(2026, 11, 22), ["90"])]  # 91 is done through yesterday
-
-
-@pytest.mark.asyncio
-async def test_partial_day_is_retried_even_when_a_later_day_is_done(db):
-    _run_row(db, date(2026, 11, 22), "90", "partial")
-    _done(db, date(2026, 11, 23), "90")
-    run, _ = await _hook(db, now=WED)  # yesterday = 24th
-    assert [c for c in _calls(run) if c[2] == ["90"]] == [
-        (date(2026, 11, 22), date(2026, 11, 22), ["90"]),
-        (date(2026, 11, 24), date(2026, 11, 24), ["90"]),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_failed_day_is_retried_on_later_days(db):
-    _run_row(db, date(2026, 11, 23), "90", "failed")
-    run, _ = await _hook(db, now=WED)
-    assert (date(2026, 11, 23), date(2026, 11, 24), ["90"]) in _calls(run)
-
-
-@pytest.mark.asyncio
-async def test_days_older_than_seven_are_never_retried(db):
-    _run_row(db, date(2026, 11, 10), "90", "partial")  # first run ever, now 14 days old
-    _done(db, date(2026, 11, 20), "90")
-    run, _ = await _hook(db, now=WED)  # yesterday = 24 → window 18..24
-    assert [c for c in _calls(run) if c[2] == ["90"]] == [
-        (date(2026, 11, 18), date(2026, 11, 19), ["90"]),
-        (date(2026, 11, 21), date(2026, 11, 24), ["90"]),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_never_searches_before_the_first_run_recorded_for_the_corte(db):
-    _done(db, date(2026, 11, 22), "90")
-    run, _ = await _hook(db, now=WED)
-    assert _calls(run) == [(date(2026, 11, 23), date(2026, 11, 24), ["90"]), (date(2026, 11, 24), date(2026, 11, 24), ["91"])]
-
-
-@pytest.mark.asyncio
-async def test_already_done_through_yesterday_is_not_redone(db):
-    _done(db, date(2026, 11, 24), "90")
-    _done(db, date(2026, 11, 24), "91")
     run, _ = await _hook(db)
     run.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_partial_day_is_not_counted_as_done(db):
-    db.add(BusquedaFechaRun(fecha=date(2026, 11, 24), corte="90", status="partial", started_at=datetime(2026, 1, 1)))
-    db.commit()
-    _done(db, date(2026, 11, 24), "91")
+async def test_empty_catalogue_triggers_a_run_without_searches(db):
     run, _ = await _hook(db)
-    assert [c.args[3] for c in run.await_args_list] == [["90"]]
+    run.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_runs_once_per_chile_day(db):
+async def test_failed_catalogue_refresh_backs_off_for_an_hour(db, monkeypatch):
+    """A failed refresh must not hit PJUD again on every station loop (only once per hour)."""
+    monkeypatch.setattr(ss, "_catalogo_fallo_at", datetime.utcnow())
+    run, eg = await _hook(db)  # empty catalogue, no search: nothing else to do
+    run.assert_not_called()
+    eg.assert_not_called()
+    monkeypatch.setattr(ss, "_catalogo_fallo_at", datetime(2026, 1, 1))
     run, _ = await _hook(db)
-    assert run.await_count == 2
-    run2, _ = await _hook(db)  # same process, same day
-    run2.assert_not_called()
+    run.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_failure_is_isolated_and_retried_next_cycle(db):
-    run = AsyncMock(side_effect=RuntimeError("boom"))
-    with patch.object(ss, "_chile_now", return_value=WED), \
+async def test_run_skips_catalogue_refresh_during_backoff_but_still_searches(db, monkeypatch):
+    _pendiente(db)
+    monkeypatch.setattr(ss, "_catalogo_fallo_at", datetime.utcnow())
+    calls = []
+
+    class FakeScraper:
+        def __init__(self, headless=True):
+            pass
+
+        async def open_public_page(self):
+            return object()
+
+        async def stop(self):
+            pass
+
+    class FakeDriver:
+        def __init__(self, page):
+            pass
+
+        async def listar_tribunales(self, corte):
+            calls.append("listar")
+            return [("1", "A")]
+
+        async def buscar(self, corte, trib, desde, hasta):
+            calls.append("buscar")
+            return []
+
+    with patch("app.scrapper.pjud.civil.CivilScraper", FakeScraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", FakeDriver):
+        await ss._run_publico_busqueda(db)
+    assert calls == ["buscar"]
+
+
+@pytest.mark.asyncio
+async def test_catalogue_refresh_failure_starts_the_backoff(db):
+    class FakeScraper:
+        def __init__(self, headless=True):
+            pass
+
+        async def open_public_page(self):
+            return object()
+
+        async def stop(self):
+            pass
+
+    class FakeDriver:
+        def __init__(self, page):
+            pass
+
+        async def listar_tribunales(self, corte):
+            raise RuntimeError("Timeout 30000ms")
+
+    with patch("app.scrapper.pjud.civil.CivilScraper", FakeScraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", FakeDriver):
+        await ss._run_publico_busqueda(db)
+    assert ss._catalogo_fallo_at is not None
+
+
+@pytest.mark.asyncio
+async def test_stale_catalogue_triggers_a_run(db):
+    _catalogo(db, at=datetime(2026, 1, 1))
+    run, _ = await _hook(db)
+    run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_daily_budget_skips_the_pending_search(db, monkeypatch):
+    _pendiente(db)
+    _catalogo(db)
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+    run, _ = await _hook(db)
+    run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_no_concurrent_run(db):
+    _pendiente(db)
+    inner = []
+
+    async def slow(_db):
+        await ss._procesar_busquedas_publicas(_db)  # re-entry while one is running
+        inner.append(ss._publico_busy)
+        return {}
+
+    run = AsyncMock(side_effect=slow)
+    with patch.object(ss, "_chile_now", return_value=NOW), \
          patch.object(ss, "egress_allowed", return_value=(True, "1.1.1.1", "allowed")), \
-         patch.object(ss, "_run_publico_fecha", run):
-        await ss._maybe_run_publico_fecha(db)  # must not raise
-    assert ss._last_publico_fecha_day is None
+         patch.object(ss, "_run_publico_busqueda", run):
+        await ss._procesar_busquedas_publicas(db)
+    assert run.await_count == 1 and inner == [True]
+    assert ss._publico_busy is False
+
+
+@pytest.mark.asyncio
+async def test_failure_is_isolated_and_releases_the_lock(db):
+    _pendiente(db)
+    run = AsyncMock(side_effect=RuntimeError("boom"))
+    with patch.object(ss, "_chile_now", return_value=NOW), \
+         patch.object(ss, "egress_allowed", return_value=(True, "1.1.1.1", "allowed")), \
+         patch.object(ss, "_run_publico_busqueda", run):
+        await ss._procesar_busquedas_publicas(db)  # must not raise
+    assert ss._publico_busy is False
+
+
+@pytest.mark.asyncio
+async def test_run_refreshes_catalogue_then_processes_oldest_search(db):
+    """_run_publico_busqueda with a fake browser/driver: one session, catalogue first."""
+    _pendiente(db)
+    calls = []
+
+    class FakeScraper:
+        def __init__(self, headless=True):
+            calls.append("scraper")
+
+        async def open_public_page(self):
+            calls.append("open")
+            return object()
+
+        async def stop(self):
+            calls.append("stop")
+
+    class FakeDriver:
+        def __init__(self, page):
+            pass
+
+        async def listar_tribunales(self, corte):
+            calls.append(("listar", corte))
+            return [("1", "A")]
+
+        async def buscar(self, corte, trib, desde, hasta):
+            calls.append(("buscar", corte, trib))
+            return []
+
+    with patch("app.scrapper.pjud.civil.CivilScraper", FakeScraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", FakeDriver):
+        stats = await ss._run_publico_busqueda(db)
+    assert calls == ["scraper", "open", ("listar", "0"), ("buscar", "0", "1"), "stop"]
+    assert stats["catalogo"] == 1
+    assert db.query(BusquedaPublica).one().estado == "lista"

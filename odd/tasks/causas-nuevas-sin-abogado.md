@@ -134,4 +134,9 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - Tribunales → "Puede ser cualquier tribunal o todos.. y en la corte siempre son todos".
   - Volumen → "Se completan en varios días (recomendado)".
   - Quién busca → "Una búsqueda en curso a la vez (recomendado)".
+- **L14 (T4 decisions, 30/11):**
+  - `pjud_busquedas` also keeps `busquedas_ok` and `busquedas_fallidas` (not exposed by the API) so `fallida` can be decided across resumed days.
+  - `encontradas` = C causas without a defendant lawyer linked to the search (stored now or before). `guardadas` = only the ones newly stored by it. The page shows `encontradas`.
+  - `["todos", "259"]` → 422 "Tribunal no válido: todos".
+  - A failed tribunal-catalogue refresh is retried at most once per hour (`_catalogo_fallo_at`), never on every station loop.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).

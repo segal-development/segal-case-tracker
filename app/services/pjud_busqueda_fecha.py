@@ -1,8 +1,10 @@
-"""Daily PJUD public "Búsqueda por Fecha": keep new C causas whose demandado has no lawyer.
+"""PJUD public "Búsqueda por Fecha" on request: keep C causas whose demandado has no lawyer.
 
 The driver (``PublicoFechaDriver`` or a fake) does all the browsing; this module owns the
-rules (S3 C-only, S4/L8 no defendant lawyer, S5 what is stored, S7 daily cap) and the
-per-(fecha, corte) run records. The demand PDF is read in memory and never stored.
+rules (S3 C-only, S4/L8 no defendant lawyer, S5 what is stored, S7 daily cap), the tribunal
+catalogue and the processing of one ``BusquedaPublica`` (S8-S12). The demand PDF is read in
+memory and never stored. The daily modal cap is a ledger kept in a ``BusquedaFechaRun`` row
+per Chile day (corte ``"0"``).
 """
 
 from __future__ import annotations
@@ -11,21 +13,24 @@ import logging
 import re
 from datetime import date, datetime, timedelta
 
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models.busqueda_fecha_run import BusquedaFechaRun
+from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica, BusquedaPublicaDemanda
 from app.models.court import Court
 from app.models.demanda_publica import DemandaPublica
+from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
 from app.services.pdf_text import extraer_texto_pdf
 
 logger = logging.getLogger(__name__)
 
-_COUNTERS = ("encontradas", "c", "con_abogado", "guardadas", "errores", "detalles")
-_LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day by this run row}
-
+_LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day}
+CORTE_TODOS = "0"  # PJUD "Todos": the corte is always all of them (S10)
+CATALOGO_MAX_EDAD = timedelta(days=7)
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")  # JWT-like detalle token
 
@@ -34,10 +39,6 @@ def _error_text(exc: BaseException) -> str:
     """``"<Class>: <first 200 chars of the message>"`` with token-looking strings removed."""
     msg = _TOKEN_RE.sub("[token]", str(exc))[:200]
     return f"{type(exc).__name__}: {msg}"
-
-
-def _days(desde: date, hasta: date) -> list[date]:
-    return [desde + timedelta(days=i) for i in range((hasta - desde).days + 1)]
 
 
 def _litigantes_json(litigantes: list[pf.Litigante]) -> list[dict]:
@@ -64,26 +65,6 @@ def presupuesto_restante(db: Session, hoy: date) -> int:
     return max(0, int(settings.PUBLICO_FECHA_MAX_DETALLES) - detalles_usados_hoy(db, hoy))
 
 
-def _get_run(db: Session, fecha: date, corte: str) -> BusquedaFechaRun:
-    run = db.query(BusquedaFechaRun).filter_by(fecha=fecha, corte=corte).one_or_none()
-    if run is None:
-        run = BusquedaFechaRun(fecha=fecha, corte=corte, status="running", started_at=datetime.utcnow())
-        db.add(run)
-    run.status = "running"
-    run.started_at = datetime.utcnow()
-    run.finished_at = None
-    run.contadores = {**dict.fromkeys(_COUNTERS, 0), _LEDGER: dict((run.contadores or {}).get(_LEDGER) or {})}
-    return run
-
-
-def _persist(db, runs, counters, ledger, ledger_base, hoy_key, diag) -> None:
-    """Write the running counters so a crash keeps the day's budget accounting."""
-    for d, run in runs.items():
-        ledger[d][hoy_key] = ledger_base[d] + counters[d]["detalles"]
-        run.contadores = {**counters[d], **diag, _LEDGER: dict(ledger[d])}
-    db.commit()
-
-
 async def _leer_texto(driver, valor: str | None) -> str | None:
     if not valor:
         return None
@@ -95,121 +76,195 @@ async def _leer_texto(driver, valor: str | None) -> str | None:
         return None
 
 
-async def run_busqueda(
-    db: Session, driver, desde: date, hasta: date, cortes: list[str], *, hoy: date | None = None
-) -> dict:
-    """Search ``desde..hasta`` per corte and tribunal; returns a summary of the whole call.
+def _registrar_detalle(db: Session, hoy: date) -> None:
+    """Count one modal open on Chile day ``hoy`` (committed before the work, so a crash keeps it)."""
+    run = db.query(BusquedaFechaRun).filter_by(fecha=hoy, corte=CORTE_TODOS).one_or_none()
+    if run is None:
+        run = BusquedaFechaRun(
+            fecha=hoy, corte=CORTE_TODOS, status="done", contadores={}, started_at=datetime.utcnow()
+        )
+        db.add(run)
+    ledger = dict((run.contadores or {}).get(_LEDGER) or {})
+    key = hoy.isoformat()
+    ledger[key] = int(ledger.get(key, 0)) + 1
+    run.contadores = {**(run.contadores or {}), _LEDGER: ledger}
+    db.commit()
 
-    ``PUBLICO_FECHA_MAX_DETALLES`` bounds the modal opens of the whole Chile day ``hoy``: what
-    earlier runs/cortes/restarts already used is read from the persisted run counters.
+
+def _descartes_run(db: Session, b: BusquedaPublica) -> BusquedaFechaRun:
+    """Per-search memo of causas already opened and rejected (a defendant lawyer), so a search
+    resumed on a later day never spends the daily cap re-opening them."""
+    corte = f"busqueda:{b.id}"
+    run = db.query(BusquedaFechaRun).filter_by(fecha=b.desde, corte=corte).one_or_none()
+    if run is None:
+        run = BusquedaFechaRun(fecha=b.desde, corte=corte, status="done", contadores={}, started_at=datetime.utcnow())
+        db.add(run)
+        db.flush()
+    return run
+
+
+def _descartada(run: BusquedaFechaRun, fila) -> bool:
+    return f"{fila.rol}|{fila.tribunal}" in ((run.contadores or {}).get("descartadas") or [])
+
+
+def _descartar(db: Session, run: BusquedaFechaRun, fila) -> None:
+    lista = list((run.contadores or {}).get("descartadas") or [])
+    lista.append(f"{fila.rol}|{fila.tribunal}")
+    run.contadores = {**(run.contadores or {}), "descartadas": lista}
+    db.commit()
+
+
+# --- tribunal catalogue (S10) ------------------------------------------------------------------
+def catalogo_vencido(db: Session, ahora: datetime | None = None) -> bool:
+    """True when the catalogue is empty or its newest row is older than 7 days."""
+    ultimo = db.query(func.max(TribunalPublico.actualizado_at)).scalar()
+    return ultimo is None or (ahora or datetime.utcnow()) - ultimo > CATALOGO_MAX_EDAD
+
+
+async def refrescar_catalogo(db: Session, driver) -> int:
+    """Read every civil tribunal (corte "0") and upsert ``(value, nombre)``; returns how many."""
+    pares = [(str(v).strip(), str(n).strip()) for v, n in await driver.listar_tribunales(CORTE_TODOS)]
+    pares = [(v, n) for v, n in pares if v]
+    if not pares:
+        raise RuntimeError("PJUD returned no tribunals")
+    ahora = datetime.utcnow()
+    existentes = {t.value: t for t in db.query(TribunalPublico).all()}
+    for v, n in pares:
+        t = existentes.get(v)
+        if t is None:
+            db.add(TribunalPublico(value=v, nombre=n, actualizado_at=ahora))
+        else:
+            t.nombre, t.actualizado_at = n, ahora
+    db.commit()
+    return len(pares)
+
+
+# --- on-request searches (S8-S12) --------------------------------------------------------------
+def siguiente_busqueda(db: Session) -> BusquedaPublica | None:
+    """Oldest pendiente / en_curso search."""
+    return (
+        db.query(BusquedaPublica)
+        .filter(BusquedaPublica.estado.in_(ESTADOS_ACTIVOS))
+        .order_by(BusquedaPublica.id)
+        .first()
+    )
+
+
+def _tribunales_de(db: Session, b: BusquedaPublica) -> list[str]:
+    if list(b.tribunales or []) == [TODOS]:
+        return [v for (v,) in db.query(TribunalPublico.value).order_by(TribunalPublico.id).all()]
+    return [str(v) for v in (b.tribunales or [])]
+
+
+def _vincular(db: Session, b: BusquedaPublica, demanda_id: int) -> None:
+    exists = db.query(BusquedaPublicaDemanda.id).filter_by(busqueda_id=b.id, demanda_id=demanda_id).first()
+    if exists is None:
+        db.add(BusquedaPublicaDemanda(busqueda_id=b.id, demanda_id=demanda_id))
+        db.flush()
+    b.encontradas = db.query(BusquedaPublicaDemanda).filter_by(busqueda_id=b.id).count()
+
+
+async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, cap: list[int]) -> bool:
+    """Search one tribunal for the whole range. Returns False when the daily cap left rows pending.
+
+    Raises when the search itself fails. ``cap`` is a one-item list with the opens left today.
+    """
+    filas = await driver.buscar(CORTE_TODOS, trib, b.desde, b.hasta)
+    memo = _descartes_run(db, b)
+    pendiente = False
+    for fila in filas:
+        if fila.fecha is None or not (b.desde <= fila.fecha <= b.hasta) or not pf.solo_civiles([fila]):
+            continue
+        existente = db.query(DemandaPublica.id).filter_by(rol=fila.rol, tribunal=fila.tribunal).first()
+        if existente is not None:
+            _vincular(db, b, existente[0])
+            db.commit()
+            continue
+        if _descartada(memo, fila):
+            continue
+        if cap[0] <= 0:
+            pendiente = True
+            continue
+        cap[0] -= 1
+        _registrar_detalle(db, hoy)
+        try:
+            html = await driver.abrir_detalle(fila)
+            litigantes = pf.parse_litigantes(html)
+            if not pf.sin_abogado_demandado(litigantes):
+                _descartar(db, memo, fila)
+                continue
+            modal = pf.parse_modal(html)
+            texto = await _leer_texto(driver, pf.extraer_valor_demanda(html))
+            d = DemandaPublica(
+                rol=fila.rol,
+                tribunal=fila.tribunal,
+                court_id=courts.get(fila.tribunal.strip().lower()),
+                corte=pf.CORTES.get(CORTE_TODOS, "Todas las cortes"),
+                caratulado=modal.caratulado or fila.caratulado,
+                fecha_ingreso=fila.fecha,
+                texto_demanda=texto,
+                litigantes=_litigantes_json(litigantes),
+                encontrada_at=datetime.utcnow(),
+            )
+            db.add(d)
+            db.flush()
+            _vincular(db, b, d.id)
+            b.guardadas += 1
+        except IntegrityError:
+            db.rollback()  # stored concurrently: same causa, never twice
+            b = db.get(BusquedaPublica, b.id)
+            otro = db.query(DemandaPublica.id).filter_by(rol=fila.rol, tribunal=fila.tribunal).first()
+            if otro is not None:
+                _vincular(db, b, otro[0])
+        except Exception:
+            db.rollback()
+            b = db.get(BusquedaPublica, b.id)
+            logger.exception("Publico fecha: row failed (%s)", fila.rol)
+        db.commit()
+    return not pendiente
+
+
+async def procesar_busqueda(db: Session, driver, b: BusquedaPublica, *, hoy: date | None = None) -> dict:
+    """Run (or resume) one search with corte "0" over its tribunals, desde..hasta in one call each.
+
+    Resumes from ``tribunales_revisados`` and persists after every tribunal. Stops for today when
+    the daily modal cap is exhausted (the search stays ``en_curso``). Ends ``lista`` or, when every
+    search failed, ``fallida`` with ``ultimo_error``.
     """
     hoy = hoy or _chile_today()
-    hoy_key = hoy.isoformat()
-    cap = presupuesto_restante(db, hoy)
-    detalles = 0
-    courts = {c.name.strip().lower(): c.id for c in db.query(Court).all()}
-    dias = _days(desde, hasta)
-    summary = {"guardadas": 0, "errores": 0, "detalles": 0, "tope": False}
-
-    for corte in cortes:
-        corte = str(corte).strip()
-        label = pf.CORTES.get(corte, corte)
-        runs = {d: _get_run(db, d, corte) for d in dias}
-        counters = {d: dict.fromkeys(_COUNTERS, 0) for d in dias}  # not on the ORM rows: rollback expires them
-        ledger = {d: dict(runs[d].contadores.get(_LEDGER) or {}) for d in dias}
-        ledger_base = {d: int(ledger[d].get(hoy_key, 0)) for d in dias}
-        pendientes = dict.fromkeys(dias, 0)
-        search_failed = False
-        diag: dict = {"busquedas_ok": 0, "busquedas_fallidas": 0}  # same for every day of the corte
-        _persist(db, runs, counters, ledger, ledger_base, hoy_key, diag)
-
-        try:
-            tribunales = await driver.listar_tribunales(corte)
-        except Exception as exc:
-            logger.exception("Publico fecha: listing tribunals failed (corte=%s)", corte)
-            diag["busquedas_fallidas"] += 1
-            diag["ultimo_error"] = _error_text(exc)
-            tribunales, search_failed = [], True
-
-        for trib_value, _trib_name in tribunales:
-            try:
-                filas = await driver.buscar(corte, trib_value, desde, hasta)
-            except Exception as exc:
-                logger.exception("Publico fecha: search failed (corte=%s tribunal=%s)", corte, trib_value)
-                search_failed = True
-                diag["busquedas_fallidas"] += 1
-                diag["ultimo_error"] = _error_text(exc)
-                continue
-            diag["busquedas_ok"] += 1
-
-            for fila in filas:
-                run = runs.get(fila.fecha) if fila.fecha else None
-                if run is None:
-                    continue
-                cnt = counters[fila.fecha]
-                cnt["encontradas"] += 1
-                if not pf.solo_civiles([fila]):
-                    continue
-                cnt["c"] += 1
-                if (
-                    db.query(DemandaPublica.id).filter_by(rol=fila.rol, tribunal=fila.tribunal).first()
-                    is not None
-                ):
-                    continue
-                if detalles >= cap:
-                    pendientes[fila.fecha] += 1
-                    summary["tope"] = True
-                    continue
-                detalles += 1
-                cnt["detalles"] += 1
-                try:
-                    html = await driver.abrir_detalle(fila)
-                    litigantes = pf.parse_litigantes(html)
-                    if not pf.sin_abogado_demandado(litigantes):
-                        cnt["con_abogado"] += 1
-                        continue
-                    modal = pf.parse_modal(html)
-                    texto = await _leer_texto(driver, pf.extraer_valor_demanda(html))
-                    db.add(
-                        DemandaPublica(
-                            rol=fila.rol,
-                            tribunal=fila.tribunal,
-                            court_id=courts.get(fila.tribunal.strip().lower()),
-                            corte=label,
-                            caratulado=modal.caratulado or fila.caratulado,
-                            fecha_ingreso=fila.fecha,
-                            texto_demanda=texto,
-                            litigantes=_litigantes_json(litigantes),
-                            encontrada_at=datetime.utcnow(),
-                        )
-                    )
-                    db.flush()
-                    cnt["guardadas"] += 1
-                except IntegrityError:
-                    db.rollback()  # stored concurrently: same causa, never twice
-                except Exception:
-                    db.rollback()
-                    cnt["errores"] += 1
-                    logger.exception("Publico fecha: row failed (%s)", fila.rol)
-                db.commit()
-
-            _persist(db, runs, counters, ledger, ledger_base, hoy_key, diag)
-
-        now = datetime.utcnow()
-        for d, run in runs.items():
-            cnt = counters[d]
-            if search_failed:
-                run.status = "failed" if cnt["guardadas"] == 0 else "partial"
-            elif pendientes[d] or cnt["errores"]:
-                run.status = "partial"
-            else:
-                run.status = "done"
-            ledger[d][hoy_key] = ledger_base[d] + cnt["detalles"]
-            run.contadores = {**cnt, **diag, _LEDGER: ledger[d]}
-            run.finished_at = now
-            summary["guardadas"] += cnt["guardadas"]
-            summary["errores"] += cnt["errores"]
+    tribunales = _tribunales_de(db, b)
+    b.estado = "en_curso"
+    b.iniciada_at = b.iniciada_at or datetime.utcnow()
+    b.tribunales_total = len(tribunales)
+    db.commit()
+    resumen = {"tope": False}
+    if not tribunales:
+        b.estado, b.ultimo_error, b.terminada_at = "fallida", "No hay tribunales para buscar.", datetime.utcnow()
         db.commit()
-
-    summary["detalles"] = detalles
-    return summary
+        return resumen
+    courts = {c.name.strip().lower(): c.id for c in db.query(Court).all()}
+    cap = [presupuesto_restante(db, hoy)]
+    for trib in tribunales[b.tribunales_revisados :]:
+        try:
+            completo = await _buscar_tribunal(db, driver, b, trib, courts, hoy, cap)
+        except Exception as exc:
+            db.rollback()
+            b = db.get(BusquedaPublica, b.id)
+            logger.exception("Publico fecha: search failed (tribunal=%s)", trib)
+            b.busquedas_fallidas += 1
+            b.ultimo_error = _error_text(exc)
+            completo = True
+        else:
+            b.busquedas_ok += 1
+        if not completo:
+            b.busquedas_ok -= 1  # re-searched on the next day: count it once
+            db.commit()
+            resumen["tope"] = True
+            return resumen
+        b.tribunales_revisados += 1
+        db.commit()
+    todo_fallo = b.busquedas_ok == 0 and b.busquedas_fallidas > 0
+    b.estado = "fallida" if todo_fallo else "lista"
+    b.terminada_at = datetime.utcnow()
+    db.commit()
+    return resumen
