@@ -1,14 +1,15 @@
-"""run_busqueda: public date search → DemandaPublica rows + per-(fecha, corte) runs."""
+"""procesar_busqueda: on-request public date search → DemandaPublica rows linked to the search."""
 
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from app.config import settings
-from app.models.busqueda_fecha_run import BusquedaFechaRun
+from app.models.busqueda_publica import BusquedaPublica, BusquedaPublicaDemanda
 from app.models.court import Court
 from app.models.demanda_publica import DemandaPublica
+from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
 from app.services import pjud_busqueda_fecha as svc
 
@@ -32,12 +33,16 @@ class FakeDriver:
         self.fail_search = fail_search
         self.tribunales = tribunales if tribunales is not None else [("259", TRIB)]
         self.modales_abiertos: list[str] = []
+        self.busquedas: list[tuple] = []
+        self.listados: list[str] = []
         self.pdfs: list[str] = []
 
     async def listar_tribunales(self, corte):
+        self.listados.append(corte)
         return list(self.tribunales)
 
     async def buscar(self, corte, tribunal, desde, hasta):
+        self.busquedas.append((corte, tribunal, desde, hasta))
         if self.fail_search:
             raise RuntimeError("search failed")
         return [r for r in self.rows if desde <= r.fecha <= hasta]
@@ -61,37 +66,79 @@ def _text(monkeypatch):
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 150, raising=False)
 
 
-def _basic(c):
-    return {k: v for k, v in c.items() if k != "detalles_por_dia"}
-
-
 D = date(2026, 11, 24)
 H = date(2026, 11, 26)
-
-
 HOY = date(2026, 11, 27)
 
 
-async def _run(db, driver, desde=D, hasta=H, cortes=("90",), hoy=HOY):
-    return await svc.run_busqueda(db, driver, desde, hasta, list(cortes), hoy=hoy)
+def _busq(db, tribunales=("259",), desde=D, hasta=H, **kw):
+    b = BusquedaPublica(desde=desde, hasta=hasta, tribunales=list(tribunales), estado="pendiente", **kw)
+    db.add(b)
+    db.commit()
+    return b
+
+
+async def _proc(db, driver, b, hoy=HOY):
+    return await svc.procesar_busqueda(db, driver, b, hoy=hoy)
+
+
+def _roles(db):
+    return sorted(r.rol for r in db.query(DemandaPublica).all())
+
+
+def _linked(db, b):
+    return sorted(
+        d.rol for d in db.query(DemandaPublica)
+        .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
+        .filter(BusquedaPublicaDemanda.busqueda_id == b.id)
+    )
 
 
 @pytest.mark.asyncio
-async def test_stores_only_causas_without_defendant_lawyer(db):
-    drv = FakeDriver()
-    await _run(db, drv)
-    roles = sorted(r.rol for r in db.query(DemandaPublica).all())
-    assert roles == ["C-1002-2026", "C-1003-2026"]
-    # E-/V- rows never open a modal
+async def test_stores_only_causas_without_defendant_lawyer_and_links_them(db):
+    drv, b = FakeDriver(), None
+    b = _busq(db)
+    await _proc(db, drv, b)
+    assert _roles(db) == ["C-1002-2026", "C-1003-2026"]
+    assert _linked(db, b) == _roles(db)
     assert "E-967-2026" not in drv.modales_abiertos and "V-77-2026" not in drv.modales_abiertos
+    assert (b.estado, b.encontradas, b.guardadas) == ("lista", 2, 2)
+    assert (b.tribunales_total, b.tribunales_revisados) == (1, 1)
+    assert b.iniciada_at is not None and b.terminada_at is not None
+
+
+@pytest.mark.asyncio
+async def test_one_search_call_per_tribunal_with_corte_zero_and_whole_range(db):
+    drv = FakeDriver(tribunales=[("259", TRIB), ("260", "2º")])
+    await _proc(db, drv, _busq(db, tribunales=("259", "260")))
+    assert drv.busquedas == [("0", "259", D, H), ("0", "260", D, H)]
+    assert drv.listados == []  # a search never lists tribunals
+
+
+@pytest.mark.asyncio
+async def test_todos_expands_to_the_catalogue(db):
+    for v in ("259", "260", "261"):
+        db.add(TribunalPublico(value=v, nombre=f"T{v}", actualizado_at=datetime.utcnow()))
+    db.commit()
+    drv = FakeDriver()
+    b = _busq(db, tribunales=("todos",))
+    await _proc(db, drv, b)
+    assert [x[1] for x in drv.busquedas] == ["259", "260", "261"]
+    assert b.tribunales == ["todos"] and b.tribunales_total == 3 and b.tribunales_revisados == 3
+
+
+@pytest.mark.asyncio
+async def test_todos_with_empty_catalogue_is_fallida(db):
+    b = _busq(db, tribunales=("todos",))
+    await _proc(db, FakeDriver(), b)
+    assert b.estado == "fallida" and b.ultimo_error
 
 
 @pytest.mark.asyncio
 async def test_stored_fields_pdf_text_and_no_rut(db):
-    await _run(db, FakeDriver())
+    await _proc(db, FakeDriver(), _busq(db))
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     assert d.tribunal == TRIB
-    assert d.corte == "C.A. de Santiago"
     assert d.caratulado == "BANCO EJEMPLO S.A./FICTICIA TRES"
     assert d.fecha_ingreso == date(2026, 11, 25)
     assert d.texto_demanda == "TEXTO DE LA DEMANDA"
@@ -102,15 +149,8 @@ async def test_stored_fields_pdf_text_and_no_rut(db):
 
 
 @pytest.mark.asyncio
-async def test_empty_or_failed_pdf_text_is_null(db):
-    await _run(db, FakeDriver(pdf=b""))
-    assert all(r.texto_demanda is None for r in db.query(DemandaPublica).all())
-    assert db.query(DemandaPublica).count() == 2
-
-
-@pytest.mark.asyncio
-async def test_pdf_download_error_still_stores_the_causa_with_null_text(db):
-    await _run(db, FakeDriver(pdf=RuntimeError("boom")))
+async def test_failed_pdf_text_still_stores_the_causa_with_null_text(db):
+    await _proc(db, FakeDriver(pdf=RuntimeError("boom")), _busq(db))
     rows = db.query(DemandaPublica).all()
     assert len(rows) == 2 and all(r.texto_demanda is None for r in rows)
 
@@ -120,147 +160,158 @@ async def test_matches_court_by_tribunal_name(db):
     c = Court(code="259", name=TRIB, region="RM", type="civil")
     db.add(c)
     db.commit()
-    await _run(db, FakeDriver())
+    await _proc(db, FakeDriver(), _busq(db))
     assert {r.court_id for r in db.query(DemandaPublica).all()} == {c.id}
 
 
 @pytest.mark.asyncio
-async def test_unknown_court_leaves_court_id_null(db):
-    await _run(db, FakeDriver())
-    assert {r.court_id for r in db.query(DemandaPublica).all()} == {None}
-
-
-@pytest.mark.asyncio
-async def test_already_stored_rol_tribunal_is_skipped_without_opening_the_modal(db):
-    await _run(db, FakeDriver())
+async def test_existing_causas_are_linked_not_reopened(db):
+    await _proc(db, FakeDriver(), _busq(db))
     drv = FakeDriver()
-    await _run(db, drv)
+    b2 = _busq(db)
+    await _proc(db, drv, b2)
     assert db.query(DemandaPublica).count() == 2
-    assert "C-1002-2026" not in drv.modales_abiertos
+    assert "C-1002-2026" not in drv.modales_abiertos and "C-1003-2026" not in drv.modales_abiertos
     assert drv.pdfs == []
+    assert _linked(db, b2) == ["C-1002-2026", "C-1003-2026"]
+    assert (b2.encontradas, b2.guardadas, b2.estado) == (2, 0, "lista")
 
 
 @pytest.mark.asyncio
-async def test_row_error_does_not_abort_the_run(db):
-    await _run(db, FakeDriver(fail_modal={"C-1002-2026"}))
-    assert [r.rol for r in db.query(DemandaPublica).all()] == ["C-1003-2026"]
-    run = db.query(BusquedaFechaRun).filter_by(fecha=date(2026, 11, 25)).one()
-    assert run.contadores["errores"] == 1
-    assert run.status == "partial"
+async def test_row_error_does_not_abort_the_search(db):
+    b = _busq(db)
+    await _proc(db, FakeDriver(fail_modal={"C-1002-2026"}), b)
+    assert _roles(db) == ["C-1003-2026"]
+    assert b.estado == "lista" and (b.encontradas, b.guardadas) == (1, 1)
 
 
 @pytest.mark.asyncio
-async def test_run_counters_per_fecha_and_corte(db):
-    await _run(db, FakeDriver())
-    runs = {r.fecha: r for r in db.query(BusquedaFechaRun).filter_by(corte="90").all()}
-    assert set(runs) == {date(2026, 11, 24), date(2026, 11, 25), date(2026, 11, 26)}
-    r25 = runs[date(2026, 11, 25)]
-    assert r25.status == "done" and r25.finished_at is not None
-    assert _basic(r25.contadores) == {"encontradas": 2, "c": 2, "con_abogado": 0, "guardadas": 2, "errores": 0, "detalles": 2}
-    r26 = runs[date(2026, 11, 26)]
-    assert _basic(r26.contadores) == {
-        "encontradas": 2, "c": 1, "con_abogado": 1, "guardadas": 0, "errores": 0, "detalles": 1,
-    }
-    r24 = runs[date(2026, 11, 24)]
-    assert r24.contadores["con_abogado"] == 1 and r24.contadores["c"] == 1
-
-
-@pytest.mark.asyncio
-async def test_day_without_results_is_recorded_done(db):
-    await _run(db, FakeDriver(), desde=date(2026, 11, 20), hasta=date(2026, 11, 21))
-    runs = db.query(BusquedaFechaRun).order_by(BusquedaFechaRun.fecha).all()
-    assert [(r.fecha, r.status) for r in runs] == [
-        (date(2026, 11, 20), "done"), (date(2026, 11, 21), "done"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_daily_cap_stops_cleanly_and_marks_partial(db, monkeypatch):
+async def test_daily_cap_stops_for_today_and_resumes_next_day(db, monkeypatch):
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 2, raising=False)
     drv = FakeDriver()
-    await _run(db, drv)
+    b = _busq(db)
+    r = await _proc(db, drv, b)
+    assert r["tope"] is True
     assert len(drv.modales_abiertos) == 2
-    statuses = {r.fecha: r.status for r in db.query(BusquedaFechaRun).all()}
-    assert "partial" in statuses.values()
-    assert statuses[date(2026, 11, 24)] == "partial"  # its C-1004 row was left for the next run
+    assert b.estado == "en_curso" and b.tribunales_revisados == 0 and b.terminada_at is None
+    assert svc.detalles_usados_hoy(db, HOY) == 2
+    # same day again: no budget, no modal
+    drv2 = FakeDriver()
+    await _proc(db, drv2, b)
+    assert drv2.modales_abiertos == [] and b.estado == "en_curso"
+    # next day: fresh budget, the stored causas are linked, the rest is opened
+    drv3 = FakeDriver()
+    r3 = await _proc(db, drv3, b, hoy=HOY + timedelta(days=1))
+    assert len(drv3.modales_abiertos) == 2
+    assert "C-1002-2026" not in drv3.modales_abiertos  # stored on day 1: linked, never reopened
+    assert b.estado == "lista" and b.tribunales_revisados == 1 and r3["tope"] is False
+    assert _linked(db, b) == _roles(db) == ["C-1002-2026", "C-1003-2026"]
+    assert b.encontradas == 2 and b.guardadas == 2
 
 
 @pytest.mark.asyncio
-async def test_search_failure_makes_the_corte_failed_not_done(db):
-    await _run(db, FakeDriver(fail_search=True))
-    statuses = {r.status for r in db.query(BusquedaFechaRun).all()}
-    assert statuses == {"failed"}
+async def test_cap_counts_across_searches_in_the_same_day(db, monkeypatch):
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 3, raising=False)
+    await _proc(db, FakeDriver(), _busq(db))  # opens 4 C rows? capped at 3
+    assert svc.detalles_usados_hoy(db, HOY) == 3
+    assert svc.presupuesto_restante(db, HOY) == 0
+    assert svc.presupuesto_restante(db, HOY + timedelta(days=1)) == 3
 
 
 @pytest.mark.asyncio
-async def test_rerun_updates_the_existing_run_row(db):
-    await _run(db, FakeDriver(fail_search=True))
-    await _run(db, FakeDriver())
-    runs = db.query(BusquedaFechaRun).filter_by(corte="90").all()
-    assert len(runs) == 3 and {r.status for r in runs} == {"done"}
-
-
-def _used_today(db, hoy=HOY):
-    return svc.detalles_usados_hoy(db, hoy)
+async def test_resume_continues_after_the_last_revisado_tribunal(db):
+    drv = FakeDriver(tribunales=[("259", TRIB), ("260", "2º"), ("261", "3º")])
+    b = _busq(db, tribunales=("259", "260", "261"), tribunales_revisados=2, tribunales_total=3)
+    b.estado = "en_curso"
+    db.commit()
+    await _proc(db, drv, b)
+    assert [x[1] for x in drv.busquedas] == ["261"]
+    assert b.tribunales_revisados == 3 and b.estado == "lista"
 
 
 @pytest.mark.asyncio
-async def test_counters_are_persisted_per_tribunal_while_the_run_progresses(db):
+async def test_progress_is_persisted_after_each_tribunal(db):
     seen = []
 
     class Spy(FakeDriver):
         async def buscar(self, corte, tribunal, desde, hasta):
-            # at the start of the 2nd tribunal the 1st one's work is already persisted
-            seen.append(_used_today(db))
-            if tribunal != "259":
-                return []
+            db.expire_all()
+            seen.append(db.query(BusquedaPublica).one().tribunales_revisados)
             return await super().buscar(corte, tribunal, desde, hasta)
 
-    await _run(db, Spy(tribunales=[("259", TRIB), ("260", "2º Juzgado Civil de Santiago")]))
-    assert seen == [0, 4]  # the 4 C rows of the 1st tribunal were already counted
+    await _proc(db, Spy(tribunales=[("259", TRIB), ("260", "2º")]), _busq(db, tribunales=("259", "260")))
+    assert seen == [0, 1]
 
 
 @pytest.mark.asyncio
-async def test_second_run_same_day_after_cap_opens_no_modal_and_is_partial(db, monkeypatch):
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 2, raising=False)
-    await _run(db, FakeDriver())
-    assert _used_today(db) == 2
-    drv = FakeDriver()
-    await _run(db, drv)
-    assert drv.modales_abiertos == []
-    assert _used_today(db) == 2
-    assert {r.status for r in db.query(BusquedaFechaRun).all()} == {"partial"}
-    assert db.query(BusquedaFechaRun).filter_by(fecha=date(2026, 11, 24)).one().status == "partial"
+async def test_partial_failures_still_end_lista_with_last_error(db):
+    class Half(FakeDriver):
+        async def buscar(self, corte, tribunal, desde, hasta):
+            if tribunal == "260":
+                raise TimeoutError("x" * 400)
+            return await super().buscar(corte, tribunal, desde, hasta)
+
+    b = _busq(db, tribunales=("259", "260"))
+    await _proc(db, Half(tribunales=[("259", TRIB), ("260", "2º")]), b)
+    assert b.estado == "lista" and b.tribunales_revisados == 2
+    assert b.ultimo_error == "TimeoutError: " + "x" * 200
 
 
 @pytest.mark.asyncio
-async def test_cap_counts_across_cortes_in_the_same_day(db, monkeypatch):
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 3, raising=False)
-    drv = FakeDriver()
-    await _run(db, drv, cortes=("90", "91"))
-    assert len(drv.modales_abiertos) == 3
-    assert _used_today(db) == 3
+async def test_every_search_failing_is_fallida_with_ultimo_error(db):
+    b = _busq(db, tribunales=("259", "260"))
+    await _proc(db, FakeDriver(fail_search=True), b)
+    assert b.estado == "fallida" and b.terminada_at is not None
+    assert b.ultimo_error == "RuntimeError: search failed"
+    assert db.query(DemandaPublica).count() == 0
 
 
 @pytest.mark.asyncio
-async def test_next_day_starts_with_a_fresh_budget(db, monkeypatch):
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 2, raising=False)
-    await _run(db, FakeDriver())
-    drv = FakeDriver()
-    await _run(db, drv, hoy=date(2026, 11, 28))
-    assert len(drv.modales_abiertos) == 2
-    assert _used_today(db, date(2026, 11, 28)) == 2
-    assert _used_today(db, HOY) == 2
+async def test_error_text_strips_detalle_tokens(db):
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlMTIz"
+
+    class Bad(FakeDriver):
+        async def buscar(self, *a):
+            raise RuntimeError(f"fail detalle={jwt} end")
+
+    b = _busq(db)
+    await _proc(db, Bad(), b)
+    assert jwt not in b.ultimo_error and b.ultimo_error.startswith("RuntimeError: fail")
 
 
-def test_budget_remaining_is_cap_minus_used_today(db, monkeypatch):
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 150, raising=False)
-    assert svc.presupuesto_restante(db, HOY) == 150
-    from datetime import datetime
-    db.add(BusquedaFechaRun(
-        fecha=date(2026, 11, 26), corte="90", status="partial", started_at=datetime.utcnow(),
-        contadores={"detalles_por_dia": {HOY.isoformat(): 150}},
-    ))
+# --- catalogue + queue -------------------------------------------------------------------------
+def test_catalogo_vencido_when_empty_or_older_than_7_days(db):
+    now = datetime(2026, 11, 30, 12)
+    assert svc.catalogo_vencido(db, now) is True
+    db.add(TribunalPublico(value="1", nombre="A", actualizado_at=now - timedelta(days=7)))
     db.commit()
-    assert svc.presupuesto_restante(db, HOY) == 0
-    assert svc.presupuesto_restante(db, date(2026, 11, 28)) == 150
+    assert svc.catalogo_vencido(db, now) is False
+    assert svc.catalogo_vencido(db, now + timedelta(seconds=1)) is True
+
+
+@pytest.mark.asyncio
+async def test_refrescar_catalogo_upserts_value_and_nombre_from_corte_zero(db):
+    db.add(TribunalPublico(value="259", nombre="viejo", actualizado_at=datetime(2026, 1, 1)))
+    db.commit()
+    drv = FakeDriver(tribunales=[("259", TRIB), ("260", "2º Juzgado")])
+    assert await svc.refrescar_catalogo(db, drv) == 2
+    assert drv.listados == ["0"]
+    assert {t.value: t.nombre for t in db.query(TribunalPublico)} == {"259": TRIB, "260": "2º Juzgado"}
+    assert svc.catalogo_vencido(db) is False
+
+
+@pytest.mark.asyncio
+async def test_refrescar_catalogo_empty_listing_raises_and_changes_nothing(db):
+    with pytest.raises(RuntimeError):
+        await svc.refrescar_catalogo(db, FakeDriver(tribunales=[]))
+    assert db.query(TribunalPublico).count() == 0
+
+
+def test_siguiente_busqueda_is_the_oldest_active(db):
+    assert svc.siguiente_busqueda(db) is None
+    done = _busq(db)
+    done.estado = "lista"
+    a = _busq(db)
+    _busq(db)
+    db.commit()
+    assert svc.siguiente_busqueda(db).id == a.id

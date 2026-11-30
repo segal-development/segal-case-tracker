@@ -170,6 +170,12 @@ async ({url, valor}) => {
 }
 """
 
+#: Bound for the Buscar response (the page's own validation popup is checked meanwhile).
+BUSCAR_TIMEOUT_MS = 30000
+_POPUP_SELECTOR = ".swal2-container, .sweet-alert"
+_CLEAR_TRIBUNALES_JS = "() => { const s = document.querySelector('#fecTribunal'); if (s) s.innerHTML = ''; }"
+_TRIBUNALES_LOADED_JS = "document.querySelectorAll('#fecTribunal option').length > 2"
+
 _SET_DATES_JS = """
 ([desde, hasta]) => { $('#fecDesde').val(desde); $('#fecHasta').val(hasta); }
 """
@@ -182,6 +188,7 @@ class PublicoFechaDriver:
         self._page = page
         self._pause_range = pause
         self._ready = False
+        self._corte: str | None = None  # corte currently selected in #corteFec
 
     async def _pause(self) -> None:
         lo, hi = self._pause_range
@@ -214,31 +221,63 @@ class PublicoFechaDriver:
         page = self._page
         # Choosing Civil already fills #fecTribunal with every civil court of the country
         # (230 seen live 27/11); empty it so the wait below sees the corte's own reload.
-        await page.evaluate("() => { const s = document.querySelector('#fecTribunal'); if (s) s.innerHTML = ''; }")
-        await page.select_option("#corteFec", str(corte))
-        await page.wait_for_function(
-            "document.querySelectorAll('#fecTribunal option').length > 2", timeout=30000
-        )
+        await self._select_corte(str(corte))
         opts = await page.eval_on_selector_all(
             "#fecTribunal option",
             "els => els.map(e => [e.value, (e.textContent || '').trim()])",
         )
         return [(v, n) for v, n in opts if v not in ("", "0")]
 
+    async def _select_corte(self, corte: str) -> None:
+        """Select the corte only when it changes: re-selecting reloads #fecTribunal and races."""
+        if self._corte == corte:
+            return
+        page = self._page
+        await page.evaluate(_CLEAR_TRIBUNALES_JS)
+        await page.select_option("#corteFec", corte)
+        await page.wait_for_function(_TRIBUNALES_LOADED_JS, timeout=30000)
+        self._corte = corte
+
+    async def _select_tribunal(self, tribunal: str) -> None:
+        page = self._page
+        for _ in range(2):
+            await page.select_option("#fecTribunal", tribunal)
+            if await page.input_value("#fecTribunal") == tribunal:
+                return
+        raise RuntimeError(f"#fecTribunal did not keep the requested tribunal {tribunal!r}")
+
+    async def _popup_text(self) -> str:
+        """Block until the page's own validation popup is visible; return its text."""
+        page = self._page
+        while True:
+            if await page.is_visible(_POPUP_SELECTOR):
+                return " ".join((await page.inner_text(_POPUP_SELECTOR)).split())
+            await asyncio.sleep(0.2)
+
     async def buscar(self, corte: str, tribunal: str, desde: date, hasta: date) -> list[FilaResultado]:
         await self._open_form()
         await self._limiter("list")
         await self._pause()
         page = self._page
-        await page.select_option("#corteFec", str(corte))
-        await page.wait_for_function(
-            "document.querySelectorAll('#fecTribunal option').length > 2", timeout=30000
-        )
-        await page.select_option("#fecTribunal", str(tribunal))
+        await self._select_corte(str(corte))
+        tribunal = str(tribunal)
+        await self._select_tribunal(tribunal)
         await page.evaluate(_SET_DATES_JS, [desde.strftime("%d/%m/%Y"), hasta.strftime("%d/%m/%Y")])
-        async with page.expect_response(lambda r: CONSULTA_FECHA_PATH in r.url, timeout=60000) as info:
+        async with page.expect_response(
+            lambda r: CONSULTA_FECHA_PATH in r.url, timeout=BUSCAR_TIMEOUT_MS
+        ) as info:
             await page.click("#btnConConsultaFec")
-        resp = await info.value
+            resp_task = asyncio.ensure_future(info.value)
+            popup_task = asyncio.ensure_future(self._popup_text())
+            try:
+                await asyncio.wait({resp_task, popup_task}, return_when=asyncio.FIRST_COMPLETED)
+                if not resp_task.done():
+                    raise RuntimeError(f"PJUD rejected the search: {popup_task.result()}")
+                resp = resp_task.result()
+            finally:
+                popup_task.cancel()
+                if not resp_task.done():
+                    resp_task.cancel()
         return parse_resultados(await resp.text())
 
     async def abrir_detalle(self, fila: FilaResultado) -> str:

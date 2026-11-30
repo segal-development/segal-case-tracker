@@ -468,6 +468,9 @@ PROCURADOR_ALLOWED = frozenset(
         # public secret-link pages (no login; the token is the guard)
         ("GET", "/publico/demandas/{token}"),
         ("GET", "/publico/demandas/{token}/{demanda_id}"),
+        ("GET", "/publico/demandas/{token}/tribunales"),
+        ("POST", "/publico/demandas/{token}/busquedas"),
+        ("GET", "/publico/demandas/{token}/busquedas/actual"),
     }
 )
 PROCURADOR_FORBIDDEN_DETAIL = "Tu perfil de procurador no tiene acceso a esta sección."

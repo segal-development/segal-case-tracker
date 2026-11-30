@@ -58,6 +58,8 @@ from app.models.app_text_setting import AppTextSetting
 from app.models.demanda_publica import DemandaPublica
 from app.models.busqueda_fecha_run import BusquedaFechaRun
 from app.models.public_link_token import PublicLinkToken
+from app.models.busqueda_publica import BusquedaPublica, BusquedaPublicaDemanda
+from app.models.tribunal_publico import TribunalPublico
 
 __all__ = [
     "Lawyer",
@@ -115,5 +117,8 @@ __all__ = [
     "CasePriority",
     "DemandaPublica",
     "BusquedaFechaRun",
+    "BusquedaPublica",
+    "BusquedaPublicaDemanda",
+    "TribunalPublico",
     "PublicLinkToken",
 ]
