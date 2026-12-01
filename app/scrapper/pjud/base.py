@@ -384,6 +384,29 @@ def classify_missing_miscausas(
 # DATA CLASSES
 # ============================================================================
 
+#: Resource types skipped in slow-network mode; scripts, styles, documents and XHR always load.
+_RECURSOS_PESADOS = frozenset({"image", "font", "media"})
+
+
+async def ajustar_contexto_red(context) -> None:
+    """Apply the station's slow-network settings to a fresh browser context.
+
+    01/12: every PJUD resource took 4-45 s on the 5G link, so pages never reached
+    DOMContentLoaded within 30-60 s. Both settings are off by default (no change).
+    """
+    if settings.PJUD_TIMEOUT_MS > 0:
+        context.set_default_timeout(settings.PJUD_TIMEOUT_MS)
+        context.set_default_navigation_timeout(settings.PJUD_TIMEOUT_MS)
+    if settings.PJUD_BLOCK_HEAVY_RESOURCES:
+        async def _filtrar(route):
+            if route.request.resource_type in _RECURSOS_PESADOS:
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await context.route("**/*", _filtrar)
+
+
 @dataclass
 class _MisCausasDiagnostics:
     """Snapshot of the page state when ``misCausas()`` is absent."""
@@ -652,6 +675,7 @@ class PJUDBaseScraper(ABC):
                 timezone_id="America/Santiago",
             )
             await self._add_stealth_init_script(self._context)
+            await ajustar_contexto_red(self._context)
             logger.info("Using persistent PJUD Chrome profile: %s", user_data_dir)
         else:
             self._persistent_context = False
@@ -789,6 +813,7 @@ class PJUDBaseScraper(ABC):
             if self._browser is None:
                 raise RuntimeError("Browser not started")
             self._context = await self._browser.new_context(**context_options)
+            await ajustar_contexto_red(self._context)
 
         self._page = await self._context.new_page()
         self._page_session_key = session_key
@@ -813,6 +838,7 @@ class PJUDBaseScraper(ABC):
                 )
             browser = self._public_browser
         self._public_context = await browser.new_context(user_agent=_CHROME_UA)
+        await ajustar_contexto_red(self._public_context)
         return await self._public_context.new_page()
 
     async def _close_public(self) -> None:

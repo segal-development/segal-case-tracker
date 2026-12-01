@@ -261,6 +261,12 @@ class Settings(BaseSettings):
     # false = the station opens a visible browser window (01/12: headless navigations to PJUD
     # hung at DOMContentLoaded while a human browser on the same machine and IP loaded fine).
     PJUD_HEADLESS: bool = True
+    # Slow-network mode (01/12: every PJUD resource took 4-45 s on the 5G link).
+    # PJUD_TIMEOUT_MS > 0 sets Playwright's default wait AND navigation timeout
+    # (0 = keep Playwright's 30 s). PJUD_BLOCK_HEAVY_RESOURCES skips images, fonts
+    # and media; scripts, styles, documents and XHR always load.
+    PJUD_TIMEOUT_MS: int = 0
+    PJUD_BLOCK_HEAVY_RESOURCES: bool = False
     PJUD_USER_DATA_DIR: str = ""            # Persistent user data dir for PJUD Chrome, empty means ephemeral Playwright context
     PJUD_VIEWPORT_WIDTH: int = 1920         # Browser viewport width (default full-HD)
     PJUD_VIEWPORT_HEIGHT: int = 1080        # Browser viewport height
