@@ -151,3 +151,17 @@ def test_busqueda_object_has_iniciada_at(client, db, link):
 def test_iniciada_at_null_on_a_pending_search(client, db, link):
     _busq(db, estado="pendiente")
     assert client.get(f"{BASE}{TOKEN}/busquedas/actual").json()["iniciada_at"] is None
+
+
+def test_busqueda_object_has_pausa_hasta(client, db, link):
+    b = _busq(db, estado="en_curso")
+    b.pausa_hasta = datetime(2026, 12, 1, 14, 30)
+    db.commit()
+    assert client.get(f"{BASE}{TOKEN}/busquedas/actual").json()["pausa_hasta"] == "2026-12-01T14:30:00"
+    listed = client.get(f"{BASE}{TOKEN}/busquedas").json()["items"]
+    assert listed[0]["pausa_hasta"] == "2026-12-01T14:30:00"
+
+
+def test_pausa_hasta_null_when_not_paused(client, db, link):
+    _busq(db, estado="en_curso")
+    assert client.get(f"{BASE}{TOKEN}/busquedas/actual").json()["pausa_hasta"] is None

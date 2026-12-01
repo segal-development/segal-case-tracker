@@ -111,6 +111,10 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   3. Rough expectation, for the UI copy only: 1 day × all tribunals ≈ 7 h; 1 tribunal × 1 month ≈ 1–2 h.
   4. The progress card says: "Para cuidar el acceso al Poder Judicial, la búsqueda avanza despacio (puede tardar hasta 12 horas)."
 
+- **S23 — Show a paused search as paused** (L21). The search object exposes `pausa_hasta` (naive UTC, or null).
+  - While `en_curso` with `pausa_hasta` in the future, the progress card shows "En pausa hasta las HH:MM" (today) or "En pausa hasta mañana HH:MM" / "En pausa hasta el dd/mm HH:MM", in local time, instead of "En curso desde las …".
+  - The saved-searches chip reads "En pausa" instead of "En curso".
+
 ## Tasks
 
 | ID | Specs | Route | Commit |
@@ -256,4 +260,5 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - PJUD footprint on 30/11 from 18:00 to 23:00 was 228–373 requests/h, against the usual ~200.
 - **L20 (01/12, Marcelo, verbatim):** "Y APARTE... SI ES NECESARIO RELENTIZAR LA BUSQUEDA... ES DECIR SI SE SELECCIONA ALGO.. QUE DEMORE HASTA 12 HORAS EN TRAER LOS DATOS SI ES NECESARIO PARA NO TENER PROBLEMAS"
   - Context: the station outage of 30/11–01/12 was the 5G link throttled to ~30 KB/s (speed test 29,656 B/s), most likely a data cap.
+- **L21 (01/12 17:00, Marcelo):** about search #4, paused by hand until 02/12 11:38, the page said "En curso". Agreed ("Dale") to show it as paused.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).
