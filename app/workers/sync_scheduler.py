@@ -391,7 +391,7 @@ class _FirmConsulta:
         from app.scrapper.pjud.clave_unica import ClaveUnicaAuth, ClaveUnicaCredentials
 
         if self._scraper is None:
-            self._scraper = CivilScraper(headless=True)
+            self._scraper = CivilScraper(headless=_pjud_headless())
             self._scraper.reuse_context = True
         sc = self._scraper
         if not sc._browser:
@@ -461,7 +461,7 @@ class _LawyerSessionConsulta:
         if self._scraper is None:
             from app.scrapper.pjud.civil import CivilScraper
 
-            self._scraper = CivilScraper(headless=True)
+            self._scraper = CivilScraper(headless=_pjud_headless())
             self._scraper.reuse_context = True
         if not self._scraper._browser:
             await self._scraper.start()
@@ -553,6 +553,11 @@ async def _maybe_run_sysgal_incorporacion(db: Session) -> None:
 # second caller must never open another browser).
 _publico_busy: bool = False
 
+
+def _pjud_headless() -> bool:
+    """Headless unless the station sets PJUD_HEADLESS=false (visible browser)."""
+    return bool(settings.PJUD_HEADLESS)
+
 # When the last tribunal-catalogue refresh failed (naive UTC). A failed refresh is retried at
 # most once per hour, never on every station loop (each try is a PJUD visit).
 _catalogo_fallo_at: Optional[datetime] = None
@@ -574,7 +579,7 @@ async def _run_publico_busqueda(db: Session) -> dict:
     from app.services import pjud_busqueda_fecha as svc
 
     global _catalogo_fallo_at
-    scraper = CivilScraper(headless=True)
+    scraper = CivilScraper(headless=_pjud_headless())
     stats: dict = {}
     try:
         page = await scraper.open_public_page()
@@ -928,7 +933,7 @@ async def _reauth(
         from app.scrapper.pjud.browser import BrowserFactory
 
         try:
-            async with BrowserFactory(headless=True) as factory:
+            async with BrowserFactory(headless=_pjud_headless()) as factory:
                 page = await factory.new_page()
                 credentials = ClaveUnicaCredentials(rut=clave_rut, password=password)
                 auth = ClaveUnicaAuth()
@@ -999,7 +1004,7 @@ async def _reauth(
         # import this module.
         from app.scrapper.pjud.civil import CivilScraper
 
-        scraper = CivilScraper(headless=True)
+        scraper = CivilScraper(headless=_pjud_headless())
         try:
             await scraper.start()
             session = await scraper.login_with_segunda_clave(lawyer.rut, password)
