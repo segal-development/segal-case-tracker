@@ -224,3 +224,15 @@ def test_list_busquedas_constant_queries(client, db):
 
 def test_busquedas_list_route_is_allow_listed():
     assert ("GET", "/publico/demandas/{token}/busquedas") in PROCURADOR_ALLOWED
+
+
+def test_list_and_detail_show_the_full_caratula_from_the_litigantes(client, db):
+    """PJUD cuts its carátula at ~25 chars ("PROMOTORA CMR FALABELLA S"); show the full one."""
+    lit = [
+        {"participante": "DTE.", "persona": "JURIDICA", "nombre": "PROMOTORA CMR FALABELLA S.A."},
+        {"participante": "DDO.", "persona": "NATURAL", "nombre": "PERSONA INVENTADA"},
+    ]
+    d = _dem(db, "C-77-2026", caratulado="PROMOTORA CMR FALABELLA S", litigantes=lit)
+    full = "PROMOTORA CMR FALABELLA S.A. / PERSONA INVENTADA"
+    assert client.get(f"/api/v1/publico/demandas/{TOKEN}").json()["items"][0]["caratulado"] == full
+    assert client.get(f"/api/v1/publico/demandas/{TOKEN}/{d.id}").json()["caratulado"] == full
