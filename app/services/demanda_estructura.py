@@ -18,6 +18,20 @@ def _nombre(valor) -> str:
     return nombre
 
 
+def caratula_completa(caratulado, litigantes_json) -> str:
+    """"DEMANDANTE / DEMANDADO" from the litigantes; PJUD cuts its own carátula at ~25 chars.
+
+    Several demandados end in " y otro" / " y otros". Falls back to the stored carátula.
+    """
+    partes = partes_desde_litigantes(litigantes_json)
+    dtes, ddos = partes["demandantes"], partes["demandados"]
+    if not dtes or not ddos:
+        return str(caratulado or "")
+    resto = len(ddos) - 1
+    cola = "" if resto == 0 else (" y otro" if resto == 1 else " y otros")
+    return f"{dtes[0]['nombre']} / {ddos[0]['nombre']}{cola}"
+
+
 def partes_desde_litigantes(litigantes_json) -> dict:
     """DTE. → demandantes, AB.DTE/AP.DTE → representantes, DDO. → demandados (names only)."""
     out: dict = {"demandantes": [], "representantes": [], "demandados": []}

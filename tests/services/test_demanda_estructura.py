@@ -170,3 +170,30 @@ def test_wrapped_summary_block_keeps_every_otrosi():
     assert items[6]["texto"] == "Se tenga Presente"
     assert items[7]["texto"] == "Señala forma de notificación"
     assert all("JUZGADO" not in i["texto"] for i in items)
+
+
+# --- PJUD cuts the carátula at ~25 chars even in the detail modal (seen 30/11:
+# --- "PROMOTORA CMR FALABELLA S"). The full one is rebuilt from the litigantes.
+def test_caratula_completa_from_partes():
+    from app.services.demanda_estructura import caratula_completa
+
+    lit = [
+        {"participante": "DTE.", "persona": "JURIDICA", "nombre": "PROMOTORA CMR FALABELLA S.A."},
+        {"participante": "AB.DTE", "persona": "NATURAL", "nombre": "ABOGADO INVENTADO (Poder Amplio)"},
+        {"participante": "DDO.", "persona": "NATURAL", "nombre": "PERSONA INVENTADA UNO"},
+    ]
+    assert caratula_completa("PROMOTORA CMR FALABELLA S", lit) == "PROMOTORA CMR FALABELLA S.A. / PERSONA INVENTADA UNO"
+
+
+def test_caratula_completa_several_demandados_and_fallback():
+    from app.services.demanda_estructura import caratula_completa
+
+    lit = [
+        {"participante": "DTE.", "nombre": "BANCO FICTICIO S.A."},
+        {"participante": "DDO.", "nombre": "UNO"},
+        {"participante": "DDO.", "nombre": "DOS"},
+    ]
+    assert caratula_completa("BANCO FICTICIO S.A./UNO", lit) == "BANCO FICTICIO S.A. / UNO y otro"
+    assert caratula_completa("CORTADA", []) == "CORTADA"
+    assert caratula_completa("CORTADA", None) == "CORTADA"
+    assert caratula_completa(None, [{"participante": "DDO.", "nombre": "X"}]) == ""
