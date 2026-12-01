@@ -64,6 +64,9 @@ class FakeDriver:
 def _text(monkeypatch):
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "TEXTO DE LA DEMANDA" if data else "")
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 150, raising=False)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 0)  # never really sleep (S22)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
 
 
 D = date(2026, 11, 24)

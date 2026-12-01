@@ -105,6 +105,12 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   5. The search becomes `lista` only when every tribunal succeeded. When some tribunals still fail after their attempts, it ends as `incompleta`, with `tribunales_fallidos` (count) exposed in the search object.
   6. The page shows `incompleta` as: "Búsqueda incompleta: N tribunales no se pudieron revisar. Lo encontrado se muestra abajo." plus "Repetir búsqueda".
 
+- **S22 — Slow, gentle pace for public searches** (L20). A requested search may take up to ~12 hours; protecting the PJUD footprint wins over speed.
+  1. A pause between tribunals, `PUBLICO_PAUSA_TRIBUNAL_S` (default 60 s), and between detail opens, `PUBLICO_PAUSA_DETALLE_S` (default 20 s), each with ±25 % random jitter.
+  2. An hourly budget for public-search PJUD actions (searches + modals + PDFs), `PUBLICO_MAX_ACCIONES_HORA` (default 60). When it is spent, the run stops, the search stays `en_curso`, and it resumes in the next hour.
+  3. Rough expectation, for the UI copy only: 1 day × all tribunals ≈ 7 h; 1 tribunal × 1 month ≈ 1–2 h.
+  4. The progress card says: "Para cuidar el acceso al Poder Judicial, la búsqueda avanza despacio (puede tardar hasta 12 horas)."
+
 ## Tasks
 
 | ID | Specs | Route | Commit |
@@ -248,4 +254,6 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - Evidence: searches #2 and #3 each ran busquedas_ok 1 and busquedas_fallidas 229, with "Page.click: Timeout 30000ms … #btnConConsultaFec" (the detail modal left open covers Buscar). Both still ended `lista`.
   - Search #4 failed with "accesoConsultaCausas is not defined"; it was stopped by hand 01/12 (estado fallida, backup 1796127247888).
   - PJUD footprint on 30/11 from 18:00 to 23:00 was 228–373 requests/h, against the usual ~200.
+- **L20 (01/12, Marcelo, verbatim):** "Y APARTE... SI ES NECESARIO RELENTIZAR LA BUSQUEDA... ES DECIR SI SE SELECCIONA ALGO.. QUE DEMORE HASTA 12 HORAS EN TRAER LOS DATOS SI ES NECESARIO PARA NO TENER PROBLEMAS"
+  - Context: the station outage of 30/11–01/12 was the 5G link throttled to ~30 KB/s (speed test 29,656 B/s), most likely a data cap.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).

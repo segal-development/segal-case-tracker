@@ -11,6 +11,16 @@ from scripts import reabrir_busquedas_fallidas as rb
 D, H = date(2026, 11, 1), date(2026, 11, 3)
 
 
+@pytest.fixture(autouse=True)
+def _sin_pausas(monkeypatch):
+    """S22 pauses (60 s / 20 s) and the hourly cap must not slow these tests down."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
+
+
 def _b(db, estado="lista", **kw):
     b = BusquedaPublica(desde=D, hasta=H, tribunales=["1", "2", "3"], estado=estado, tribunales_total=3,
                         tribunales_revisados=3, ultimo_error="Page.click: Timeout", terminada_at=datetime(2026, 12, 1), **kw)

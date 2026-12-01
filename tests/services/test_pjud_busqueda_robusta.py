@@ -34,6 +34,9 @@ class Flaky(FakeDriver):
 def _cfg(monkeypatch):
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "TEXTO")
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 150, raising=False)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 0)  # never really sleep (S22)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
 
 
 def _b(db, n):

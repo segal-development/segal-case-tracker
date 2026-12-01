@@ -9,7 +9,9 @@ per Chile day (corte ``"0"``).
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import random
 import re
 from datetime import date, datetime, timedelta
 
@@ -31,6 +33,8 @@ from app.services.pdf_text import extraer_texto_pdf
 logger = logging.getLogger(__name__)
 
 _LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day}
+_LEDGER_HORA = "acciones_por_hora"  # {"YYYY-MM-DDTHH" Chile hour: public PJUD actions made that hour} (S22.2)
+JITTER = 0.25
 CORTE_TODOS = "0"  # PJUD "Todos": the corte is always all of them (S10)
 CATALOGO_MAX_EDAD = timedelta(days=7)
 DIAS_CERRADO = 3  # a tribunal+day older than this (Chile days) and fully reviewed is served from the DB
@@ -81,6 +85,70 @@ async def _leer_texto(driver, valor: str | None) -> str | None:
     except Exception:
         logger.warning("Publico fecha: demand PDF read failed (non-fatal)")
         return None
+
+
+class _SinPresupuestoHora(Exception):
+    """The hour's budget of PJUD actions is spent: stop the run cleanly (not a failure)."""
+
+
+def _hora_chile(t: datetime) -> datetime:
+    """Naive UTC ``t`` → naive Chile wall-clock time."""
+    from zoneinfo import ZoneInfo
+
+    return t.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("America/Santiago")).replace(tzinfo=None)
+
+
+def _clave_hora(t: datetime) -> str:
+    return _hora_chile(t).strftime("%Y-%m-%dT%H")
+
+
+def acciones_usadas_hora(db: Session, t: datetime) -> int:
+    """Public PJUD actions already made in the Chile hour of ``t``, summed from the persisted runs."""
+    key = _clave_hora(t)
+    total = 0
+    for (cont,) in db.query(BusquedaFechaRun.contadores).all():
+        total += int(((cont or {}).get(_LEDGER_HORA) or {}).get(key, 0))
+    return total
+
+
+def _registrar_accion(db: Session, hoy: date, t: datetime) -> None:
+    """Count one public PJUD action in the Chile hour of ``t`` (committed, so a crash keeps it)."""
+    run = db.query(BusquedaFechaRun).filter_by(fecha=hoy, corte=CORTE_TODOS).one_or_none()
+    if run is None:
+        run = BusquedaFechaRun(
+            fecha=hoy, corte=CORTE_TODOS, status="done", contadores={}, started_at=datetime.utcnow()
+        )
+        db.add(run)
+    ledger = dict((run.contadores or {}).get(_LEDGER_HORA) or {})
+    key = _clave_hora(t)
+    ledger[key] = int(ledger.get(key, 0)) + 1
+    run.contadores = {**(run.contadores or {}), _LEDGER_HORA: ledger}
+    db.commit()
+
+
+class _Ritmo:
+    """Injectable pace: sleep, jitter source and clock, plus the hourly action budget."""
+
+    def __init__(self, hoy: date, sleep=None, rng=None, reloj=None):
+        self.hoy = hoy
+        self.sleep = sleep or asyncio.sleep
+        self.rng = rng or random
+        self.reloj = reloj or datetime.utcnow
+
+    async def pausar(self, base: int) -> None:
+        if int(base) > 0:
+            await self.sleep(base * self.rng.uniform(1 - JITTER, 1 + JITTER))
+
+    def reservar(self, db: Session, *, bloquear: bool = True) -> None:
+        """Count one action; raise when the hour's budget is already spent (``bloquear``)."""
+        t = self.reloj()
+        tope = int(settings.PUBLICO_MAX_ACCIONES_HORA)
+        if bloquear and tope > 0 and acciones_usadas_hora(db, t) >= tope:
+            raise _SinPresupuestoHora
+        _registrar_accion(db, self.hoy, t)
+
+    def proxima_hora(self) -> datetime:
+        return self.reloj().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
 
 
 def _registrar_detalle(db: Session, hoy: date) -> None:
@@ -231,7 +299,7 @@ def _marcar_dias(db: Session, trib: str, dias: list[date]) -> None:
     db.commit()
 
 
-async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts: dict, hoy: date, cap: list[int]) -> bool:
+async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts: dict, hoy: date, cap: list[int], ritmo: _Ritmo) -> bool:
     """Handle the C rows of one PJUD answer. Returns False when the cap left rows pending."""
     pendiente = False
     for fila in filas:
@@ -253,8 +321,10 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
         if cap[0] <= 0:
             pendiente = True
             continue
+        ritmo.reservar(db)  # raises _SinPresupuestoHora before anything is spent
         cap[0] -= 1
         _registrar_detalle(db, hoy)
+        await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
         try:
             html = await driver.abrir_detalle(fila)
             litigantes = pf.parse_litigantes(html)
@@ -268,7 +338,10 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
                 db.commit()
                 continue
             modal = pf.parse_modal(html)
-            texto = await _leer_texto(driver, pf.extraer_valor_demanda(html))
+            valor = pf.extraer_valor_demanda(html)
+            if valor:
+                ritmo.reservar(db, bloquear=False)  # counted, never blocks: the modal is already paid
+            texto = await _leer_texto(driver, valor)
             d = DemandaPublica(
                 procedimiento=modal.procedimiento,
                 materia=modal.materia or de.extraer_materia(texto),
@@ -289,6 +362,8 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
             _vincular(db, b, d.id)
             _upsert_revision(db, fila, tiene_abogado=False, demanda_id=d.id)
             b.guardadas += 1
+        except _SinPresupuestoHora:
+            raise
         except IntegrityError:
             db.rollback()  # stored concurrently: same causa, never twice
             b = db.get(BusquedaPublica, b.id)
@@ -303,7 +378,7 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
     return not pendiente
 
 
-async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, cap: list[int]) -> bool:
+async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, cap: list[int], ritmo: _Ritmo) -> bool:
     """Search one tribunal over the days not already closed in the cache.
 
     Returns False when the daily cap left rows pending. Raises when the search itself fails.
@@ -315,8 +390,9 @@ async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, ca
     faltan = [d for d in _dias(b.desde, b.hasta) if d not in servidos]
     completo = True
     for desde, hasta in _tramos(faltan):
+        ritmo.reservar(db)
         filas = await driver.buscar(CORTE_TODOS, trib, desde, hasta)
-        if not await _procesar_filas(db, driver, b, filas, desde, hasta, courts, hoy, cap):
+        if not await _procesar_filas(db, driver, b, filas, desde, hasta, courts, hoy, cap, ritmo):
             completo = False
     if completo and faltan:
         _marcar_dias(db, trib, faltan)
@@ -352,7 +428,15 @@ def _reintentables(b: BusquedaPublica, tribunales: list[str]) -> list[str]:
 
 
 async def procesar_busqueda(
-    db: Session, driver, b: BusquedaPublica, *, hoy: date | None = None, ahora: datetime | None = None
+    db: Session,
+    driver,
+    b: BusquedaPublica,
+    *,
+    hoy: date | None = None,
+    ahora: datetime | None = None,
+    sleep=None,
+    rng=None,
+    reloj=None,
 ) -> dict:
     """Run (or resume) one search with corte "0" over its tribunals, desde..hasta in one call each.
 
@@ -362,10 +446,14 @@ async def procesar_busqueda(
     the position of the first never-attempted tribunal. After 3 consecutive failures the run
     stops and the search waits 30 minutes (``pausa_hasta``). Stops for today when the daily modal
     cap is exhausted. Ends ``lista`` only when every tribunal succeeded; ``incompleta`` when the
-    rest exhausted their attempts.
+    rest exhausted their attempts. Slow pace (S22): jittered pauses between tribunals and
+    before each detail, and an hourly budget of PJUD actions; when spent the search stays
+    ``en_curso`` with ``pausa_hasta`` at the start of the next hour.
     """
     hoy = hoy or _chile_today()
+    ahora_dado = ahora is not None
     ahora = ahora or datetime.utcnow()
+    ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora_dado else None))
     tribunales = _tribunales_de(db, b)
     b.estado = "en_curso"
     b.iniciada_at = b.iniciada_at or datetime.utcnow()
@@ -382,9 +470,19 @@ async def procesar_busqueda(
     posicion = b.tribunales_revisados + len(b.tribunales_fallidos_detalle or {})
     cola = tribunales[posicion:] + [v for v in _reintentables(b, tribunales) if v not in tribunales[posicion:]]
     seguidos = 0
-    for trib in cola:
+    for i, trib in enumerate(cola):
         try:
-            completo = await _buscar_tribunal(db, driver, b, trib, courts, hoy, cap)
+            if i > 0:
+                await ritmo.pausar(settings.PUBLICO_PAUSA_TRIBUNAL_S)
+            completo = await _buscar_tribunal(db, driver, b, trib, courts, hoy, cap, ritmo)
+        except _SinPresupuestoHora:
+            db.rollback()
+            b = db.get(BusquedaPublica, b.id)
+            b.estado = "en_curso"
+            b.pausa_hasta = ritmo.proxima_hora()
+            db.commit()
+            resumen["tope_hora"] = True
+            return resumen
         except Exception as exc:
             db.rollback()
             b = db.get(BusquedaPublica, b.id)
