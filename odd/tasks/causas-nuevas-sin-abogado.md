@@ -97,6 +97,14 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - "Buscar" is disabled, with a message, when a date is missing or "Desde" is after "Hasta".
   - No delete and no expiry for now (the design leaves both open).
 
+- **S21 — Robust multi-tribunal search** (L19). A search over many tribunals must really review every tribunal, never hammer PJUD, and never report "lista" when tribunals failed.
+  1. Before every tribunal search, close the detail modal left open by the previous causa: hide it, empty it, remove the backdrops and `modal-open`. Then wait until `#btnConConsultaFec` is visible and enabled before clicking.
+  2. If the page lost its consulta context (e.g. `accesoConsultaCausas is not defined`, or the form is missing), reload the index and reopen the Búsqueda por Fecha form once, then retry that tribunal once.
+  3. Brake: after 3 consecutive failed tribunals, stop this run, keep the search `en_curso`, and resume no earlier than 30 minutes later. Every attempt, failed or not, goes through the PJUD limiter and is counted.
+  4. Failed tribunals are recorded, with value and last error, and retried in later runs up to 3 attempts each.
+  5. The search becomes `lista` only when every tribunal succeeded. When some tribunals still fail after their attempts, it ends as `incompleta`, with `tribunales_fallidos` (count) exposed in the search object.
+  6. The page shows `incompleta` as: "Búsqueda incompleta: N tribunales no se pudieron revisar. Lo encontrado se muestra abajo." plus "Repetir búsqueda".
+
 ## Tasks
 
 | ID | Specs | Route | Commit |
@@ -116,6 +124,9 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 | T10 | S17–S19 (backend) | worker, backend: migration 097, station parse, backfill script, API contract below | |
 | T11 | S17–S19 (UI) | worker, front: redesign per the handoff | |
+
+| T12 | S21 (backend) | worker, backend: driver modal cleanup, page recovery, brake, failed-tribunal retries, `incompleta`, a reopen script for searches #2–#4 | |
+| T13 | S21.6 (UI) | worker, front: `incompleta` state | |
 
 ### Visor contract (T10 ↔ T11)
 
@@ -233,4 +244,8 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - Answers: "Separarlo al guardar (recomendado)"; "Sin RUT (recomendado)"; "Compartida (recomendado)".
   - Screens 2 (Seguimiento prioritario) and 3 (Tarjeta de causa) come after screen 1.
 - **L18 (30/11 17:29, Marcelo, verbatim):** "MIRA AAQUI TENGO ESTE NUEVO DISENIO DE UNAS COSAS : /Users/marcelo/Downloads/design_handoff_causas_y_seguimiento/README.md" → the README added item 6, "Búsquedas guardadas" (S20), and the screen 1 .dc.html changed; screens 2 and 3 are unchanged.
+- **L19 (01/12 09:08, Marcelo, verbatim):** "Estuve revisando la extraccion de ayer y no funciono como esperaba … Puse todos los tribunaales y solamente me exxtrajo coosas de el tribunal de Arica … Los demas no los tomo en cuenta o no se que paso... debemos ver bien eso..   porque no es lo que queremos para el funcionamiento... tambien... si estoo no nos vaya a bloquear en el PJUD ya que siento que no lo hemos construido bien"
+  - Evidence: searches #2 and #3 each ran busquedas_ok 1 and busquedas_fallidas 229, with "Page.click: Timeout 30000ms … #btnConConsultaFec" (the detail modal left open covers Buscar). Both still ended `lista`.
+  - Search #4 failed with "accesoConsultaCausas is not defined"; it was stopped by hand 01/12 (estado fallida, backup 1796127247888).
+  - PJUD footprint on 30/11 from 18:00 to 23:00 was 228–373 requests/h, against the usual ~200.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).

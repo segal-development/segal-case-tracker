@@ -181,6 +181,7 @@ def _busqueda_dict(b: BusquedaPublica, nuevas: int, sin_revisar: int) -> dict:
         "estado": b.estado,
         "tribunales_total": b.tribunales_total,
         "tribunales_revisados": b.tribunales_revisados,
+        "tribunales_fallidos": b.tribunales_fallidos or 0,
         "encontradas": b.encontradas,
         "guardadas": b.guardadas,
         "nuevas": nuevas,

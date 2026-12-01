@@ -244,7 +244,7 @@ async def test_progress_is_persisted_after_each_tribunal(db):
 
 
 @pytest.mark.asyncio
-async def test_partial_failures_still_end_lista_with_last_error(db):
+async def test_partial_failures_never_end_lista_and_keep_last_error(db):
     class Half(FakeDriver):
         async def buscar(self, corte, tribunal, desde, hasta):
             if tribunal == "260":
@@ -252,16 +252,20 @@ async def test_partial_failures_still_end_lista_with_last_error(db):
             return await super().buscar(corte, tribunal, desde, hasta)
 
     b = _busq(db, tribunales=("259", "260"))
-    await _proc(db, Half(tribunales=[("259", TRIB), ("260", "2º")]), b)
-    assert b.estado == "lista" and b.tribunales_revisados == 2
+    drv = Half(tribunales=[("259", TRIB), ("260", "2º")])
+    for _ in range(3):
+        await _proc(db, drv, b)
+    assert b.estado == "incompleta" and b.tribunales_revisados == 1 and b.tribunales_fallidos == 1
     assert b.ultimo_error == "TimeoutError: " + "x" * 200
 
 
 @pytest.mark.asyncio
-async def test_every_search_failing_is_fallida_with_ultimo_error(db):
+async def test_every_search_failing_ends_incompleta_with_ultimo_error(db):
     b = _busq(db, tribunales=("259", "260"))
-    await _proc(db, FakeDriver(fail_search=True), b)
-    assert b.estado == "fallida" and b.terminada_at is not None
+    drv = FakeDriver(fail_search=True)
+    for _ in range(3):
+        await _proc(db, drv, b)
+    assert b.estado == "incompleta" and b.terminada_at is not None and b.tribunales_fallidos == 2
     assert b.ultimo_error == "RuntimeError: search failed"
     assert db.query(DemandaPublica).count() == 0
 

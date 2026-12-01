@@ -13,7 +13,7 @@ import logging
 import re
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,9 @@ _LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day}
 CORTE_TODOS = "0"  # PJUD "Todos": the corte is always all of them (S10)
 CATALOGO_MAX_EDAD = timedelta(days=7)
 DIAS_CERRADO = 3  # a tribunal+day older than this (Chile days) and fully reviewed is served from the DB
+MAX_INTENTOS_TRIBUNAL = 3  # attempts per failed tribunal before it is given up (S21.4)
+FRENO_FALLOS_SEGUIDOS = 3  # consecutive failed tribunals that stop a run (S21.3)
+PAUSA_FRENO = timedelta(minutes=30)
 RECHEQUEO_SIN_ABOGADO = timedelta(days=7)  # a causa without lawyer is reopened only after this
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")  # JWT-like detalle token
@@ -121,11 +124,15 @@ async def refrescar_catalogo(db: Session, driver) -> int:
 
 
 # --- on-request searches (S8-S12) --------------------------------------------------------------
-def siguiente_busqueda(db: Session) -> BusquedaPublica | None:
-    """Oldest pendiente / en_curso search."""
+def siguiente_busqueda(db: Session, ahora: datetime | None = None) -> BusquedaPublica | None:
+    """Oldest pendiente / en_curso search that is not paused by the brake (S21.3)."""
+    ahora = ahora or datetime.utcnow()
     return (
         db.query(BusquedaPublica)
-        .filter(BusquedaPublica.estado.in_(ESTADOS_ACTIVOS))
+        .filter(
+            BusquedaPublica.estado.in_(ESTADOS_ACTIVOS),
+            or_(BusquedaPublica.pausa_hasta.is_(None), BusquedaPublica.pausa_hasta <= ahora),
+        )
         .order_by(BusquedaPublica.id)
         .first()
     )
@@ -316,18 +323,54 @@ async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, ca
     return completo
 
 
-async def procesar_busqueda(db: Session, driver, b: BusquedaPublica, *, hoy: date | None = None) -> dict:
+def _registrar_fallo(b: BusquedaPublica, trib: str, exc: BaseException) -> None:
+    detalle = dict(b.tribunales_fallidos_detalle or {})
+    previo = detalle.get(trib) or {}
+    err = _error_text(exc)
+    detalle[trib] = {"intentos": int(previo.get("intentos", 0)) + 1, "ultimo_error": err}
+    b.tribunales_fallidos_detalle = detalle
+    b.tribunales_fallidos = len(detalle)
+    b.busquedas_fallidas += 1
+    b.ultimo_error = err
+
+
+def _registrar_exito(b: BusquedaPublica, trib: str) -> None:
+    detalle = dict(b.tribunales_fallidos_detalle or {})
+    detalle.pop(trib, None)
+    b.tribunales_fallidos_detalle = detalle
+    b.tribunales_fallidos = len(detalle)
+    b.busquedas_ok += 1
+    b.tribunales_revisados += 1
+
+
+def _reintentables(b: BusquedaPublica, tribunales: list[str]) -> list[str]:
+    return [
+        v
+        for v, d in (b.tribunales_fallidos_detalle or {}).items()
+        if int((d or {}).get("intentos", 0)) < MAX_INTENTOS_TRIBUNAL and v in tribunales
+    ]
+
+
+async def procesar_busqueda(
+    db: Session, driver, b: BusquedaPublica, *, hoy: date | None = None, ahora: datetime | None = None
+) -> dict:
     """Run (or resume) one search with corte "0" over its tribunals, desde..hasta in one call each.
 
-    Resumes from ``tribunales_revisados`` and persists after every tribunal. Stops for today when
-    the daily modal cap is exhausted (the search stays ``en_curso``). Ends ``lista`` or, when every
-    search failed, ``fallida`` with ``ultimo_error``.
+    ``tribunales_revisados`` counts only the tribunals that succeeded. Failed ones are recorded
+    in ``tribunales_fallidos_detalle`` and retried in later runs (max 3 attempts each); because
+    every tribunal is either reviewed or failed once processed, ``revisados + len(fallidos)`` is
+    the position of the first never-attempted tribunal. After 3 consecutive failures the run
+    stops and the search waits 30 minutes (``pausa_hasta``). Stops for today when the daily modal
+    cap is exhausted. Ends ``lista`` only when every tribunal succeeded; ``incompleta`` when the
+    rest exhausted their attempts.
     """
     hoy = hoy or _chile_today()
+    ahora = ahora or datetime.utcnow()
     tribunales = _tribunales_de(db, b)
     b.estado = "en_curso"
     b.iniciada_at = b.iniciada_at or datetime.utcnow()
     b.tribunales_total = len(tribunales)
+    b.pausa_hasta = None
     db.commit()
     resumen = {"tope": False}
     if not tribunales:
@@ -336,27 +379,38 @@ async def procesar_busqueda(db: Session, driver, b: BusquedaPublica, *, hoy: dat
         return resumen
     courts = {c.name.strip().lower(): c.id for c in db.query(Court).all()}
     cap = [presupuesto_restante(db, hoy)]
-    for trib in tribunales[b.tribunales_revisados :]:
+    posicion = b.tribunales_revisados + len(b.tribunales_fallidos_detalle or {})
+    cola = tribunales[posicion:] + [v for v in _reintentables(b, tribunales) if v not in tribunales[posicion:]]
+    seguidos = 0
+    for trib in cola:
         try:
             completo = await _buscar_tribunal(db, driver, b, trib, courts, hoy, cap)
         except Exception as exc:
             db.rollback()
             b = db.get(BusquedaPublica, b.id)
             logger.exception("Publico fecha: search failed (tribunal=%s)", trib)
-            b.busquedas_fallidas += 1
-            b.ultimo_error = _error_text(exc)
-            completo = True
-        else:
-            b.busquedas_ok += 1
+            _registrar_fallo(b, trib, exc)
+            db.commit()
+            seguidos += 1
+            if seguidos >= FRENO_FALLOS_SEGUIDOS:
+                break
+            continue
         if not completo:
-            b.busquedas_ok -= 1  # re-searched on the next day: count it once
             db.commit()
             resumen["tope"] = True
             return resumen
-        b.tribunales_revisados += 1
+        seguidos = 0
+        _registrar_exito(b, trib)
         db.commit()
-    todo_fallo = b.busquedas_ok == 0 and b.busquedas_fallidas > 0
-    b.estado = "fallida" if todo_fallo else "lista"
-    b.terminada_at = datetime.utcnow()
+    fallidos = dict(b.tribunales_fallidos_detalle or {})
+    quedan_nuevos = b.tribunales_revisados + len(fallidos) < len(tribunales)
+    if not quedan_nuevos and not _reintentables(b, tribunales):
+        b.estado = "incompleta" if fallidos else "lista"
+        if not fallidos:
+            b.ultimo_error = None
+        b.terminada_at = datetime.utcnow()
+    else:
+        b.pausa_hasta = ahora + PAUSA_FRENO
+        resumen["pausa"] = True
     db.commit()
     return resumen
