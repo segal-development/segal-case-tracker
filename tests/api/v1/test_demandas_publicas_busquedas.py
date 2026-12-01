@@ -74,7 +74,7 @@ def test_create_returns_201_with_the_busqueda_object(client, db, link, catalogo)
     assert r.status_code == 201
     body = r.json()
     assert set(body) == {"id", "desde", "hasta", "tribunales", "estado", "tribunales_total",
-                         "tribunales_revisados", "encontradas", "guardadas", "nuevas", "sin_revisar", "creada_at", "iniciada_at", "terminada_at"}
+                         "tribunales_revisados", "tribunales_fallidos", "encontradas", "guardadas", "nuevas", "sin_revisar", "creada_at", "iniciada_at", "terminada_at"}
     assert body["desde"] == "2026-11-01" and body["hasta"] == "2026-11-20"
     assert body["tribunales"] == ["259", "260"]
     assert (body["estado"], body["tribunales_total"], body["tribunales_revisados"]) == ("pendiente", 2, 0)
@@ -147,7 +147,7 @@ def test_conflict_while_one_is_active(client, db, link, catalogo, estado):
     assert db.query(BusquedaPublica).count() == 1
 
 
-@pytest.mark.parametrize("estado", ["lista", "fallida"])
+@pytest.mark.parametrize("estado", ["lista", "fallida", "incompleta"])
 def test_finished_search_does_not_block_a_new_one(client, db, link, catalogo, estado):
     db.add(BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["259"], estado=estado))
     db.commit()
@@ -231,3 +231,22 @@ def test_nuevas_counts_linked_demandas_stored_by_that_search(client, db, link):
 
 def test_nuevas_is_zero_on_a_fresh_search(client, link, catalogo):
     assert _post(client, tribunales=["259"]).json()["nuevas"] == 0
+
+
+# --- S21: tribunales_fallidos ----------------------------------------------------------------
+def test_search_object_exposes_tribunales_fallidos_everywhere(client, db, link, catalogo):
+    r = _post(client)
+    assert r.json()["tribunales_fallidos"] == 0
+    b = db.query(BusquedaPublica).one()
+    b.estado, b.tribunales_fallidos = "incompleta", 2
+    db.commit()
+    assert client.get(BASE + TOKEN + "/busquedas/actual").json()["tribunales_fallidos"] == 2
+    items = client.get(BASE + TOKEN + "/busquedas").json()["items"]
+    assert items[0]["estado"] == "incompleta" and items[0]["tribunales_fallidos"] == 2
+
+
+def test_paused_en_curso_search_still_blocks_a_new_one(client, db, link, catalogo):
+    db.add(BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["259"], estado="en_curso",
+                           pausa_hasta=datetime(2099, 1, 1)))
+    db.commit()
+    assert _post(client).status_code == 409

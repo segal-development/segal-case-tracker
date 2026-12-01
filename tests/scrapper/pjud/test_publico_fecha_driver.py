@@ -131,12 +131,11 @@ async def test_corte_change_clears_tribunal_options_then_selects_then_waits():
     page.calls.clear()
     await drv.buscar("91", "300", D, D)
     names = [c[0] + (":" + c[1] if c[0] == "select_option" else "") for c in page.calls]
-    clear = names.index("evaluate")
+    clear = next(i for i, c in enumerate(page.calls) if c[0] == "evaluate" and "innerHTML" in c[1])
     corte = names.index("select_option:#corteFec")
     wait = names.index("wait_for_function")
     trib = names.index("select_option:#fecTribunal")
     assert clear < corte < wait < trib
-    assert "innerHTML" in page.of("evaluate")[0][1]
 
 
 async def test_tribunal_reset_by_reload_is_reselected_once():

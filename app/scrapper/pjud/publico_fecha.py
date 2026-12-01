@@ -182,6 +182,27 @@ _POPUP_SELECTOR = ".swal2-container, .sweet-alert"
 _CLEAR_TRIBUNALES_JS = "() => { const s = document.querySelector('#fecTribunal'); if (s) s.innerHTML = ''; }"
 _TRIBUNALES_LOADED_JS = "document.querySelectorAll('#fecTribunal option').length > 2"
 
+# Hide + empty the detail modal left open by the previous causa and drop its backdrops: a shown
+# modal covers Buscar (prod 01/12: every tribunal after the first timed out on the click).
+_CERRAR_DETALLE_JS = (
+    "() => { const m = $('#modalDetalleCivil'); if (m.length) { m.modal('hide'); m.empty(); }"
+    " $('.modal-backdrop').remove(); $('body').removeClass('modal-open'); }"
+)
+_FORM_PRESENTE_JS = "() => !!document.querySelector('#formConsultaFec')"
+_BUSCAR_LISTO_JS = (
+    "() => { const b = document.querySelector('#btnConConsultaFec');"
+    " return !!b && !b.disabled && b.offsetParent !== null; }"
+)
+_BUSCAR_LISTO_TIMEOUT_MS = 15000
+_CONTEXTO_PERDIDO = ("accesoConsultaCausas", "formConsultaFec")
+
+
+def _contexto_perdido(exc: BaseException) -> bool:
+    """True when the page lost its consulta context (reload the form, then retry once)."""
+    msg = str(exc)
+    return any(m in msg for m in _CONTEXTO_PERDIDO)
+
+
 _SET_DATES_JS = """
 ([desde, hasta]) => { $('#fecDesde').val(desde); $('#fecHasta').val(hasta); }
 """
@@ -260,15 +281,33 @@ class PublicoFechaDriver:
                 return " ".join((await page.inner_text(_POPUP_SELECTOR)).split())
             await asyncio.sleep(0.2)
 
+    async def _cerrar_detalle(self) -> None:
+        await self._page.evaluate(_CERRAR_DETALLE_JS)
+
     async def buscar(self, corte: str, tribunal: str, desde: date, hasta: date) -> list[FilaResultado]:
+        try:
+            return await self._buscar_una(corte, tribunal, desde, hasta)
+        except Exception as exc:
+            if not _contexto_perdido(exc):
+                raise
+            logger.warning("Publico fecha: consulta context lost, reloading the form once")
+            self._ready = False
+            self._corte = None
+            return await self._buscar_una(corte, tribunal, desde, hasta)
+
+    async def _buscar_una(self, corte: str, tribunal: str, desde: date, hasta: date) -> list[FilaResultado]:
         await self._open_form()
+        page = self._page
+        if await page.evaluate(_FORM_PRESENTE_JS) is False:
+            raise RuntimeError("#formConsultaFec missing: the consulta context was lost")
         await self._limiter("list")
         await self._pause()
-        page = self._page
+        await self._cerrar_detalle()
         await self._select_corte(str(corte))
         tribunal = str(tribunal)
         await self._select_tribunal(tribunal)
         await page.evaluate(_SET_DATES_JS, [desde.strftime("%d/%m/%Y"), hasta.strftime("%d/%m/%Y")])
+        await page.wait_for_function(_BUSCAR_LISTO_JS, timeout=_BUSCAR_LISTO_TIMEOUT_MS)
         async with page.expect_response(
             lambda r: CONSULTA_FECHA_PATH in r.url, timeout=BUSCAR_TIMEOUT_MS
         ) as info:
@@ -294,10 +333,7 @@ class PublicoFechaDriver:
         # The previous modal stays shown ("modal in") and would intercept a lupa click, so
         # hide and empty it, then call the page's own detalleCausaCivil(token): it runs the
         # reCAPTCHA v3 step itself and replaces the modal HTML (seen live 27/11).
-        await page.evaluate(
-            "() => { const m = $('#modalDetalleCivil'); if (m.length) { m.modal('hide'); m.empty(); }"
-            " $('.modal-backdrop').remove(); $('body').removeClass('modal-open'); }"
-        )
+        await self._cerrar_detalle()
         await page.evaluate("(t) => detalleCausaCivil(t)", fila.detalle)
         await page.wait_for_function(
             "(document.querySelector('#modalDetalleCivil')||{}).innerText?.includes('Litigantes')",

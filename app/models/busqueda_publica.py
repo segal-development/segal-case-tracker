@@ -11,7 +11,7 @@ from sqlalchemy import JSON, Column, Date, DateTime, Integer, String, Text, Uniq
 
 from app.core.database import Base
 
-ESTADOS = ("pendiente", "en_curso", "lista", "fallida")
+ESTADOS = ("pendiente", "en_curso", "lista", "fallida", "incompleta")
 ESTADOS_ACTIVOS = ("pendiente", "en_curso")
 TODOS = "todos"
 
@@ -35,6 +35,11 @@ class BusquedaPublica(Base):
     # Internal diagnostics (not exposed by the API): decide `fallida` across resumed days.
     busquedas_ok = Column(Integer, nullable=False, default=0)
     busquedas_fallidas = Column(Integer, nullable=False, default=0)
+    # S21: tribunals that failed and are still to retry: {value: {intentos, ultimo_error}}.
+    tribunales_fallidos_detalle = Column(JSON, nullable=True)
+    tribunales_fallidos = Column(Integer, nullable=False, default=0, server_default="0")
+    # S21: brake. While in the future the station skips this search.
+    pausa_hasta = Column(DateTime, nullable=True)
 
 
 class BusquedaPublicaDemanda(Base):

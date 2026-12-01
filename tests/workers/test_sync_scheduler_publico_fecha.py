@@ -354,3 +354,21 @@ def test_the_lawyer_loop_no_longer_runs_the_public_searches():
     src = inspect.getsource(ss)
     assert src.count("_procesar_busquedas_publicas(") == 2  # its definition + the job's only call
     assert "_publico_busquedas_job" in src
+
+
+@pytest.mark.asyncio
+async def test_paused_search_does_not_trigger_a_run_until_the_pause_ends(db):
+    from datetime import timedelta
+
+    _catalogo(db)
+    db.add(BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["1"], estado="en_curso",
+                           pausa_hasta=datetime.utcnow() + timedelta(minutes=20)))
+    db.commit()
+    run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
+    b = db.query(BusquedaPublica).one()
+    b.pausa_hasta = datetime.utcnow() - timedelta(seconds=1)
+    db.commit()
+    run, _ = await _hook(db)
+    run.assert_awaited_once()
