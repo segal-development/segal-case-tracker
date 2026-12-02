@@ -73,3 +73,12 @@ def test_excel_partes_without_parties_is_all_empty():
     assert de.partes_para_excel(None, None, con_rut=True) == {
         "rut_demandado": "", "nombre_demandado": "", "rut_demandante": "", "nombre_demandante": "",
     }
+
+
+@pytest.mark.parametrize("texto", [
+    "la suma de $ 1234.50", "la suma de $ 1234,50", "la suma de $ 15000000,00",
+    "la suma de $ 12.34.567", "la suma de $ 1.2345",
+])
+def test_monto_ambiguo_o_con_decimales_es_none(texto):
+    """Verifier blocker: a truncated prefix must never be returned as the amount."""
+    assert de.extraer_monto(texto) is None

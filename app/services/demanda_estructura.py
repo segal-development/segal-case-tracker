@@ -143,7 +143,9 @@ def extraer_documento_codigo(texto) -> str | None:
 
 
 # --- S24.3 monto -------------------------------------------------------------------------------
-_NUM = r"(\d{1,3}(?:\.\d{3})+|\d+)(?![\d.,]\d)"
+# The number must end where the text's number ends: no digit next, and no "."/"," followed by a digit
+# (decimals, odd grouping). Otherwise backtracking would return a truncated prefix ("1234.50" -> 123).
+_NUM = r"(\d{1,3}(?:\.\d{3})+|\d+)(?!\d|[.,]\d)"
 _MONTO_RE = re.compile(
     r"(?:suma|cantidad|monto)\s+(?:total\s+)?(?:de|ascendente\s+a)\s*"
     rf"(?:\$\s*{_NUM}|{_NUM}\s*pesos)",
