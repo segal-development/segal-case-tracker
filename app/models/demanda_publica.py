@@ -6,7 +6,7 @@ Deliberately has NO FK to ``cases`` (only the optional ``courts``).
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Column, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 
 from app.core.database import Base
 
@@ -30,3 +30,9 @@ class DemandaPublica(Base):
     documento_codigo = Column(Text, nullable=True)
     petitorio = Column(JSON, nullable=True, default=list)
     vista_at = Column(DateTime, nullable=True)
+    # S24: RUTs of the parties ([{rol, nombre, rut}]; Excel only, NEVER returned by the screen
+    # endpoints; SQL NULL = not captured yet, [] = reviewed, nothing readable), the PJUD token that
+    # opens the demand (never the PDF) and the claimed amount (CLP).
+    partes_rut = Column(JSON(none_as_null=True), nullable=True)
+    pjud_doc_token = Column(Text, nullable=True)
+    monto = Column(BigInteger, nullable=True)

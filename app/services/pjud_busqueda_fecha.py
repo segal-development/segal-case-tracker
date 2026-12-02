@@ -57,6 +57,14 @@ def _litigantes_json(litigantes: list[pf.Litigante]) -> list[dict]:
     return [{"participante": x.participante, "persona": x.persona, "nombre": x.nombre} for x in litigantes]
 
 
+def _partes_rut_json(litigantes: list[pf.Litigante]) -> list[dict]:
+    """S24.1: rol / nombre / rut of every party. Excel only; never returned by the screen endpoints."""
+    return [
+        {"rol": (x.participante or "").strip(), "nombre": (x.nombre or "").strip(), "rut": (x.rut or "").strip()}
+        for x in litigantes
+    ]
+
+
 def _chile_today() -> date:
     from zoneinfo import ZoneInfo
 
@@ -355,6 +363,9 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
                 fecha_ingreso=fila.fecha,
                 texto_demanda=de.limpiar_texto(texto) or None,
                 litigantes=_litigantes_json(litigantes),
+                partes_rut=_partes_rut_json(litigantes),
+                pjud_doc_token=valor or None,
+                monto=de.extraer_monto(texto),
                 encontrada_at=datetime.utcnow(),
             )
             db.add(d)
@@ -511,4 +522,114 @@ async def procesar_busqueda(
         b.pausa_hasta = ahora + PAUSA_FRENO
         resumen["pausa"] = True
     db.commit()
+    return resumen
+
+
+# --- S24.4 backfill of saved causas ------------------------------------------------------------
+def _valor_tribunal(db: Session) -> dict[str, str]:
+    """Lower-cased tribunal name -> PJUD value, from the catalogue."""
+    return {n.strip().lower(): v for v, n in db.query(TribunalPublico.value, TribunalPublico.nombre).all()}
+
+
+def _pendientes_pjud(db: Session) -> list[tuple[DemandaPublica, str]]:
+    """Causas never read for RUTs (``partes_rut`` NULL) whose tribunal is searchable, oldest first."""
+    valores = _valor_tribunal(db)
+    filas = db.query(DemandaPublica).filter(DemandaPublica.partes_rut.is_(None)).order_by(DemandaPublica.id).all()
+    return [(d, valores[d.tribunal.strip().lower()]) for d in filas if d.tribunal.strip().lower() in valores]
+
+
+def hay_pendientes_backfill(db: Session) -> bool:
+    return bool(_pendientes_pjud(db))
+
+
+def backfill_con_presupuesto(db: Session, hoy: date, ahora: datetime | None = None) -> bool:
+    """True when saved causas wait for RUT/token and both the daily and the hourly budgets have room."""
+    tope = int(settings.PUBLICO_MAX_ACCIONES_HORA)
+    if presupuesto_restante(db, hoy) <= 0:
+        return False
+    if tope > 0 and acciones_usadas_hora(db, ahora or datetime.utcnow()) >= tope:
+        return False
+    return hay_pendientes_backfill(db)
+
+
+def _completar_montos(db: Session) -> None:
+    """Monto from the stored text: no PJUD call. Never guesses (None stays None)."""
+    for d in db.query(DemandaPublica).filter(DemandaPublica.monto.is_(None), DemandaPublica.texto_demanda.isnot(None)):
+        monto = de.extraer_monto(d.texto_demanda)
+        if monto is not None:
+            d.monto = monto
+    db.commit()
+
+
+async def completar_pendientes(
+    db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None, sleep=None, rng=None, reloj=None
+) -> dict:
+    """Fill RUTs and the PJUD token of saved causas by re-opening them (one search per tribunal+day).
+
+    Counted in the S22 hourly budget and the daily modal cap; resumable (a causa is done once
+    ``partes_rut`` is not NULL) and idempotent. A causa the search no longer returns, or whose
+    modal has no parties, is marked ``[]`` and not retried. Monto comes from the stored text.
+    """
+    hoy = hoy or _chile_today()
+    ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
+    resumen = {"completadas": 0, "fallos": 0}
+    _completar_montos(db)
+    cap = [presupuesto_restante(db, hoy)]
+    grupos: dict[tuple[str, date | None], list[DemandaPublica]] = {}
+    for d, valor in _pendientes_pjud(db):
+        grupos.setdefault((valor, d.fecha_ingreso), []).append(d)
+    seguidos = 0
+    for (valor, fecha), demandas in grupos.items():
+        if fecha is None:
+            continue
+        if cap[0] <= 0:
+            resumen["tope"] = True
+            break
+        try:
+            ritmo.reservar(db)
+            filas = await driver.buscar(CORTE_TODOS, valor, fecha, fecha)
+        except _SinPresupuestoHora:
+            resumen["tope_hora"] = True
+            break
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Publico fecha backfill: search failed (%s)", _error_text(exc))
+            resumen["fallos"] += 1
+            seguidos += 1
+            if seguidos >= FRENO_FALLOS_SEGUIDOS:
+                break
+            continue
+        por_rol = {(f.rol, f.tribunal.strip().lower()): f for f in filas}
+        for d in demandas:
+            fila = por_rol.get((d.rol, d.tribunal.strip().lower()))
+            if fila is None:
+                d.partes_rut = []  # not returned any more: nothing to read, never retried
+                db.commit()
+                continue
+            if cap[0] <= 0:
+                resumen["tope"] = True
+                break
+            try:
+                ritmo.reservar(db)
+                cap[0] -= 1
+                _registrar_detalle(db, hoy)
+                await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
+                html = await driver.abrir_detalle(fila)
+                d.partes_rut = _partes_rut_json(pf.parse_litigantes(html))
+                d.pjud_doc_token = d.pjud_doc_token or pf.extraer_valor_demanda(html)
+                db.commit()
+                resumen["completadas"] += 1
+                seguidos = 0
+            except _SinPresupuestoHora:
+                resumen["tope_hora"] = True
+                break
+            except Exception as exc:
+                db.rollback()
+                logger.warning("Publico fecha backfill: row failed (%s)", _error_text(exc))
+                resumen["fallos"] += 1
+                seguidos += 1
+                if seguidos >= FRENO_FALLOS_SEGUIDOS:
+                    break
+        if resumen.get("tope_hora") or resumen.get("tope") or seguidos >= FRENO_FALLOS_SEGUIDOS:
+            break
     return resumen

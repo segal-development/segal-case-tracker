@@ -115,7 +115,15 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - While `en_curso` with `pausa_hasta` in the future, the progress card shows "En pausa hasta las HH:MM" (today) or "En pausa hasta mañana HH:MM" / "En pausa hasta el dd/mm HH:MM", in local time, instead of "En curso desde las …".
   - The saved-searches chip reads "En pausa" instead of "En curso".
 
+- **S24 — Excel columns requested by the firm** (L22). The export (`GET /{token}/export`) has exactly these columns, in this order: `Rut Demandado`, `Nombre Demandado`, `Rut Demandante`, `Nombre Demandante`, `URL PDF`, `Monto`, `Rol`, `Tribunal`, `Fecha` (fecha de ingreso, dd/mm/aaaa). Several parties of the same role are joined with " / " in the same order in both RUT and name columns.
+  - **S24.1 RUT, Excel only, behind a switch.** When a causa is saved (and on backfill) the RUT of each party is stored with its name and role. RUTs are never returned by the screen endpoints. The export fills the two RUT columns only while the DB goal/setting `demandas_publicas_rut_en_excel` is 1; otherwise the columns exist but stay empty. Default absent = off (waiting for Carla's confirmation on data use). This replaces the earlier "never store RUT" rule for parties only.
+  - **S24.2 PDF link without storing the PDF.** Store only the PJUD token used to open the demand (the `valorEncTxtDmda` value posted to `docu.php`), never the PDF. `URL PDF` = `<public front/API base>/api/v1/publico/demandas/{link_token}/pdf/{demanda_id}`. That endpoint (no login, same secret link check, 404 "Link no válido." otherwise, noindex/no-store) returns a small HTML page that auto-submits a POST form to the PJUD `docu.php` URL with the stored token, from the user's own browser (our server makes no PJUD request). If no token is stored, the cell is empty. Whether the token expires is verified by hand (open the link today and tomorrow); if it fails, Marcelo is asked again (store PDF / drop column).
+  - **S24.3 Monto.** Parsed at save from the demand text: the main amount claimed ("la suma de $ 1.234.567" or similar, CLP). Exported as a number. Empty if not found; never guessed.
+  - **S24.4 Backfill of causas already saved.** The station completes RUT, PJUD token and monto for saved causas that lack them, re-opening each in PJUD, counted inside the hourly action budget (S22) and after the active search's own work; resumable; idempotent.
+
 ## Tasks
+
+- [ ] **T24** — S24.1–S24.4 backend: migration 099 (party RUTs, PJUD doc token, monto), capture at save, monto parser, export 9 columns with RUT switch, public `/pdf/{id}` auto-POST page, station backfill inside the S22 budget.
 
 | ID | Specs | Route | Commit |
 |----|-------|-------|--------|
@@ -260,5 +268,6 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - PJUD footprint on 30/11 from 18:00 to 23:00 was 228–373 requests/h, against the usual ~200.
 - **L20 (01/12, Marcelo, verbatim):** "Y APARTE... SI ES NECESARIO RELENTIZAR LA BUSQUEDA... ES DECIR SI SE SELECCIONA ALGO.. QUE DEMORE HASTA 12 HORAS EN TRAER LOS DATOS SI ES NECESARIO PARA NO TENER PROBLEMAS"
   - Context: the station outage of 30/11–01/12 was the 5G link throttled to ~30 KB/s (speed test 29,656 B/s), most likely a data cap.
+- **L22 (02/12, Marcelo):** "hay que cambiar un poco el excel de descarga por estos: Rut Demandado, Nombre Demandado, Rut Demandante, Nombre Demandante, URL PDF, Monto, Rol, tribunal, fecha". Choices: RUT stored for Excel only, enabled when Carla confirms; PDF link without storing the PDF, test first ("Es que no hay otra manera de no guardar esos PDFs pero si obtener los links? Si es solo para la descarga"); complete old causas slowly.
 - **L21 (01/12 17:00, Marcelo):** about search #4, paused by hand until 02/12 11:38, the page said "En curso". Agreed ("Dale") to show it as paused.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).

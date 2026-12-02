@@ -140,3 +140,51 @@ def extraer_procedimiento(texto) -> str | None:
 
 def extraer_documento_codigo(texto) -> str | None:
     return _linea(r"^[ \t]*C[oó]d(?:igo|\.)?[ \t]+(?:del?[ \t]+)?documento[ \t]*:[ \t]*([A-Za-z0-9][\w\-/.]*)[ \t]*$", texto)
+
+
+# --- S24.3 monto -------------------------------------------------------------------------------
+# The number must end where the text's number ends: no digit next, and no "."/"," followed by a digit
+# (decimals, odd grouping). Otherwise backtracking would return a truncated prefix ("1234.50" -> 123).
+_NUM = r"(\d{1,3}(?:\.\d{3})+|\d+)(?!\d|[.,]\d)"
+_MONTO_RE = re.compile(
+    r"(?:suma|cantidad|monto)\s+(?:total\s+)?(?:de|ascendente\s+a)\s*"
+    rf"(?:\$\s*{_NUM}|{_NUM}\s*pesos)",
+    re.IGNORECASE,
+)
+
+
+def extraer_monto(texto) -> int | None:
+    """Main amount claimed ("la suma de $ 1.234.567"), CLP as int. ``None`` when absent; never guesses."""
+    try:
+        if not isinstance(texto, str) or not texto.strip():
+            return None
+        m = _MONTO_RE.search(texto)
+        if m is None:
+            return None
+        valor = int((m.group(1) or m.group(2)).replace(".", ""))
+        return valor or None
+    except Exception:  # never break a save
+        return None
+
+
+# --- S24.1 Excel party columns -------------------------------------------------------------------
+def _por_codigo(items, codigo: str) -> list[dict]:
+    out = []
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict):
+            continue
+        code = str(it.get("participante") or it.get("rol") or "").strip().upper().rstrip(".")
+        if code == codigo and _nombre(it.get("nombre")):
+            out.append(it)
+    return out
+
+
+def partes_para_excel(litigantes_json, partes_rut, *, con_rut: bool) -> dict:
+    """Names (from litigantes) and RUTs (from the stored parties, only when ``con_rut``) joined " / "."""
+    out = {}
+    for clave, codigo in (("demandado", "DDO"), ("demandante", "DTE")):
+        nombres = [_nombre(p.get("nombre")) for p in _por_codigo(litigantes_json, codigo)]
+        ruts = [str(p.get("rut") or "").strip() for p in _por_codigo(partes_rut, codigo)] if con_rut else []
+        out[f"rut_{clave}"] = " / ".join(r for r in ruts if r)
+        out[f"nombre_{clave}"] = " / ".join(nombres)
+    return out

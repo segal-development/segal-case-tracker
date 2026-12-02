@@ -372,3 +372,101 @@ async def test_paused_search_does_not_trigger_a_run_until_the_pause_ends(db):
     db.commit()
     run, _ = await _hook(db)
     run.assert_awaited_once()
+
+
+# --- S24.4: backfill of saved causas, only when the active search has no work -------------------
+def _guardada(db, nombre="A"):
+    from app.models.demanda_publica import DemandaPublica
+
+    db.add(DemandaPublica(rol="C-1-2026", tribunal=nombre, caratulado="x", fecha_ingreso=date(2026, 11, 1), litigantes=[]))
+    db.commit()
+
+
+@pytest.mark.asyncio
+async def test_causa_pending_backfill_triggers_a_run(db):
+    _catalogo(db)
+    _guardada(db)
+    run, eg = await _hook(db)
+    run.assert_awaited_once()
+    eg.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_backfill_not_pending_when_tribunal_is_not_searchable_or_done(db):
+    from app.models.demanda_publica import DemandaPublica
+
+    _catalogo(db)
+    _guardada(db, nombre="Desconocido")
+    run, _ = await _hook(db)
+    run.assert_not_called()
+    _guardada_ok = DemandaPublica(rol="C-2-2026", tribunal="A", caratulado="x", litigantes=[], partes_rut=[])
+    db.add(_guardada_ok)
+    db.commit()
+    run, _ = await _hook(db)
+    run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_backfill_does_not_trigger_when_the_hour_budget_is_spent(db, monkeypatch):
+    from app.models.busqueda_fecha_run import BusquedaFechaRun
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    _guardada(db)
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 1, raising=False)
+    now = datetime(2026, 11, 25, 9, 0)
+    db.add(BusquedaFechaRun(fecha=now.date(), corte="0", status="done", started_at=datetime.utcnow(),
+                            contadores={"acciones_por_hora": {now.strftime("%Y-%m-%dT%H"): 1}}))
+    db.commit()
+    monkeypatch.setattr(svc, "_hora_chile", lambda t: now)
+    run, _ = await _hook(db, now=now)
+    run.assert_not_called()
+
+
+def _fakes(calls, *, backfill_result=None):
+    class FakeScraper:
+        def __init__(self, headless=True):
+            pass
+
+        async def open_public_page(self):
+            return object()
+
+        async def stop(self):
+            pass
+
+    class FakeDriver:
+        def __init__(self, page):
+            pass
+
+    return FakeScraper, FakeDriver
+
+
+@pytest.mark.asyncio
+async def test_run_backfills_only_when_the_search_has_no_work(db, monkeypatch):
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    _guardada(db)
+    calls = []
+
+    async def fake_completar(_db, driver, **kw):
+        calls.append("backfill")
+        return {"completadas": 1}
+
+    async def fake_procesar(_db, driver, b, **kw):
+        calls.append("search")
+        b.estado = "lista"
+        _db.commit()
+        return {}
+
+    monkeypatch.setattr(svc, "completar_pendientes", fake_completar)
+    monkeypatch.setattr(svc, "procesar_busqueda", fake_procesar)
+    scraper, driver = _fakes(calls)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        stats = await ss._run_publico_busqueda(db)
+        assert calls == ["backfill"] and stats["backfill"] == {"completadas": 1}
+        calls.clear()
+        _pendiente(db)  # an active search with work: it goes first and the backfill waits
+        stats = await ss._run_publico_busqueda(db)
+        assert calls == ["search"] and "backfill" not in stats
