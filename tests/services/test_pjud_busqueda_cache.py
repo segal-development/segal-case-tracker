@@ -22,6 +22,9 @@ HOY_RECIENTE = date(2026, 11, 27)  # 24..26 Nov are all within 3 days
 def _cfg(db, monkeypatch):
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "TEXTO" if data else "")
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 150, raising=False)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 0)  # never really sleep (S22)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
     db.add(TribunalPublico(value="259", nombre=TRIB, actualizado_at=datetime.utcnow()))
     db.commit()
 

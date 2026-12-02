@@ -188,6 +188,7 @@ def _busqueda_dict(b: BusquedaPublica, nuevas: int, sin_revisar: int) -> dict:
         "sin_revisar": sin_revisar,
         "creada_at": b.creada_at,
         "iniciada_at": b.iniciada_at,
+        "pausa_hasta": b.pausa_hasta,
         "terminada_at": b.terminada_at,
     }
 
