@@ -39,6 +39,10 @@ KEY_REINICIO_HECHO = "estacion_reinicio_hecho_at"
 #: Read by app/services/egress_guard.py, written by the admin endpoint.
 KEY_IPS_PERMITIDAS = "estacion_ips_permitidas"
 
+#: 1 = the public demandas Excel export fills the two RUT columns (S24.1); absent/0 = empty. Default OFF
+#: until Carla confirms the data use. Never affects the screen endpoints (they never return RUTs).
+KEY_DEMANDAS_RUT_EN_EXCEL = "demandas_publicas_rut_en_excel"
+
 DEFAULT_POR_DIA = 0  # 0 = OFF
 DEFAULT_POR_HORA = 10
 

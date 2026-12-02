@@ -6,20 +6,25 @@ The token is a path param named ``token`` (redacted by the activity audit) and i
 
 import hashlib
 import hmac
+from html import escape
 from datetime import date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
+from app.config import settings
 from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica, BusquedaPublicaDemanda
 from app.models.demanda_publica import DemandaPublica
 from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkToken
 from app.models.tribunal_publico import TribunalPublico
+from app.scrapper.pjud.publico_fecha import PUBLICO_DOCU_URL
+from app.services import app_settings
 from app.services import demanda_estructura as de
 
 router = APIRouter()
@@ -296,13 +301,17 @@ def busqueda_actual(token: str, response: Response, db: Session = Depends(get_db
 
 
 @router.get("/demandas/{token}/export")
-def exportar_demandas(token: str, response: Response, busqueda_id: int = Query(...), db: Session = Depends(get_db)):
+def exportar_demandas(
+    token: str, request: Request, response: Response, busqueda_id: int = Query(...), db: Session = Depends(get_db)
+):
     _no_index(response)
     _validate_token(db, token)
     creada_at = db.query(BusquedaPublica.creada_at).filter(BusquedaPublica.id == busqueda_id).first()
     if creada_at is None:
         raise HTTPException(status_code=404, detail="Búsqueda no encontrada.", headers=_HEADERS)
     creada = creada_at[0]
+    con_rut = app_settings.get_int(db, app_settings.KEY_DEMANDAS_RUT_EN_EXCEL, 0) == 1
+    base = (settings.PUBLICO_API_BASE_URL or str(request.base_url)).rstrip("/")
     rows = (
         db.query(DemandaPublica)
         .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
@@ -319,10 +328,38 @@ def exportar_demandas(token: str, response: Response, busqueda_id: int = Query(.
                 "caratulado": de.caratula_completa(d.caratulado, d.litigantes),
                 "nueva": d.encontrada_at is not None and d.encontrada_at >= creada,
                 "texto_demanda": d.texto_demanda,
+                **de.partes_para_excel(d.litigantes, d.partes_rut, con_rut=con_rut),
+                "url_pdf": f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pjud_doc_token else None,
+                "monto": d.monto,
             }
             for d in rows
         ]
     }
+
+
+_PDF_HEADERS = {**_HEADERS, "Referrer-Policy": "no-referrer"}
+
+
+@router.get("/demandas/{token}/pdf/{demanda_id}", response_class=HTMLResponse)
+def abrir_pdf(token: str, demanda_id: int, db: Session = Depends(get_db)):
+    """S24.2: tiny page that POSTs the stored PJUD token to docu.php from the user's own browser.
+
+    Our server makes no PJUD request and never keeps the PDF.
+    """
+    _validate_token(db, token)
+    valor = db.query(DemandaPublica.pjud_doc_token).filter(DemandaPublica.id == demanda_id).scalar()
+    if not valor:
+        raise _invalid()
+    page = (
+        '<!doctype html><html lang="es"><head><meta charset="utf-8">'
+        '<meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">'
+        "<title>Abriendo demanda…</title></head><body>"
+        f'<form id="f" method="post" action="{escape(PUBLICO_DOCU_URL)}">'
+        f'<input type="hidden" name="valorEncTxtDmda" value="{escape(valor, quote=True)}">'
+        '<noscript><button type="submit">Abrir demanda en el Poder Judicial</button></noscript></form>'
+        '<script>document.getElementById("f").submit();</script></body></html>'
+    )
+    return HTMLResponse(page, headers=_PDF_HEADERS)
 
 
 @router.get("/demandas/{token}/{demanda_id}")

@@ -203,6 +203,7 @@ class Settings(BaseSettings):
     # Slow pace of public searches (S22): pauses carry +/-25% random jitter.
     PUBLICO_PAUSA_TRIBUNAL_S: int = 60          # pause between tribunals
     PUBLICO_PAUSA_DETALLE_S: int = 20           # pause before each detail (modal) open
+    PUBLICO_API_BASE_URL: str = ""              # public base of this API for the Excel "URL PDF" links; "" = request base
     PUBLICO_MAX_ACCIONES_HORA: int = 60         # searches + modals + PDFs per Chile hour; 0 = no hourly cap
     # Allow-list of client IPs/CIDRs for the Sysgal patrocinio endpoint (comma-separated).
     # Empty = no restriction. Defense in depth: the API key is the real gate.

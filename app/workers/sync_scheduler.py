@@ -596,6 +596,10 @@ async def _run_publico_busqueda(db: Session) -> dict:
         if busqueda is not None and svc.presupuesto_restante(db, svc._chile_today()) > 0:
             stats.update(await svc.procesar_busqueda(db, driver, busqueda))
             stats["busqueda_id"] = busqueda.id
+        elif busqueda is None and svc.hay_pendientes_backfill(db):
+            # S24.4: the active search has no work this cycle, so complete saved causas (RUT/token)
+            # inside the same hourly/daily budgets.
+            stats["backfill"] = await svc.completar_pendientes(db, driver)
         return stats
     finally:
         try:
@@ -625,7 +629,12 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
         from app.services import pjud_busqueda_fecha as svc
 
         pendiente = svc.siguiente_busqueda(db) is not None and svc.presupuesto_restante(db, now.date()) > 0
-        if not pendiente and not _catalogo_due(db):
+        backfill = (
+            not pendiente
+            and svc.siguiente_busqueda(db) is None
+            and svc.backfill_con_presupuesto(db, now.date())
+        )
+        if not pendiente and not backfill and not _catalogo_due(db):
             return
         allowed, ip, reason = await asyncio.to_thread(egress_allowed)
         if not allowed:

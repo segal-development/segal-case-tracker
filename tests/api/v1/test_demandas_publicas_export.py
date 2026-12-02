@@ -65,6 +65,9 @@ def test_item_fields_and_texto_included(client, db, link):
     assert item == {
         "fecha_ingreso": "2026-11-01", "rol": "C-1-2026", "tribunal": "1º Juzgado",
         "caratulado": "A / C-1-2026", "nueva": True, "texto_demanda": "x" * 40000,
+        # S24 columns: empty/None when nothing was captured
+        "rut_demandado": "", "nombre_demandado": "", "rut_demandante": "", "nombre_demandante": "",
+        "url_pdf": None, "monto": None,
     }
 
 
