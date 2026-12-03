@@ -1,6 +1,6 @@
 """S22.1-S22.2: gentle pace — jittered pauses and a persisted per-Chile-hour budget of PJUD actions."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -153,3 +153,65 @@ async def test_resumed_search_finishes_once_the_hour_rolls_over(db, monkeypatch)
     assert b.estado == "lista"
     run = db.query(BusquedaFechaRun).filter_by(fecha=date(2026, 11, 27)).one()
     assert run.contadores["acciones_por_hora"]["2026-11-27T09"] >= 1 + len(drv.modales_abiertos)
+
+
+# --- S25: the daily cap shows as a pause until the next Chile midnight -----------------------------
+@pytest.fixture
+def _sin_pausas(monkeypatch):
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
+
+
+def _busq_tope(db):
+    b = BusquedaPublica(desde=D, hasta=H, tribunales=["259"], estado="pendiente")
+    db.add(b)
+    db.commit()
+    return b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hoy,ahora,medianoche",
+    [
+        (date(2026, 11, 27), datetime(2026, 11, 27, 12, 30), datetime(2026, 11, 28, 3, 0)),  # summer, UTC-3
+        (date(2026, 7, 10), datetime(2026, 7, 10, 12, 30), datetime(2026, 7, 11, 4, 0)),  # winter, UTC-4
+    ],
+)
+async def test_daily_cap_pauses_until_next_chile_midnight(db, _sin_pausas, monkeypatch, hoy, ahora, medianoche):
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
+    b = _busq_tope(db)
+    resumen = await svc.procesar_busqueda(db, FakeDriver(), b, hoy=hoy, ahora=ahora)
+    assert resumen["tope"] is True and "tope_hora" not in resumen
+    assert b.estado == "en_curso" and b.terminada_at is None
+    assert b.pausa_hasta == medianoche
+    assert b.tribunales_revisados == 0 and b.tribunales_fallidos == 0 and b.busquedas_fallidas == 0
+    assert not b.tribunales_fallidos_detalle
+    assert svc.siguiente_busqueda(db, ahora) is None
+    assert svc.siguiente_busqueda(db, medianoche) is not None
+
+
+@pytest.mark.asyncio
+async def test_daily_cap_pause_resumes_after_midnight(db, _sin_pausas, monkeypatch):
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
+    b = _busq_tope(db)
+    await svc.procesar_busqueda(db, FakeDriver(), b, hoy=HOY, ahora=AHORA)
+    midnight = b.pausa_hasta
+    drv = FakeDriver()
+    for _ in range(5):  # one detail per Chile day until the search is done
+        if b.estado != "en_curso":
+            break
+        dia = (midnight - timedelta(hours=1)).date() + timedelta(days=1)
+        await svc.procesar_busqueda(db, drv, b, hoy=dia, ahora=midnight)
+        midnight = b.pausa_hasta
+    assert b.estado == "lista" and b.pausa_hasta is None
+
+
+@pytest.mark.asyncio
+async def test_backfill_keeps_the_daily_cap_pause(db, _sin_pausas, monkeypatch):
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
+    b = _busq_tope(db)
+    await svc.procesar_busqueda(db, FakeDriver(), b, hoy=HOY, ahora=AHORA)
+    pausa = b.pausa_hasta
+    await svc.completar_pendientes(db, FakeDriver(), hoy=HOY, ahora=AHORA)
+    db.refresh(b)
+    assert b.estado == "en_curso" and b.pausa_hasta == pausa

@@ -13,7 +13,7 @@ import asyncio
 import logging
 import random
 import re
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
@@ -157,6 +157,15 @@ class _Ritmo:
 
     def proxima_hora(self) -> datetime:
         return self.reloj().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+
+    def proxima_medianoche(self) -> datetime:
+        """Next 00:00 America/Santiago after now, as naive UTC (DST-safe through zoneinfo)."""
+        from zoneinfo import ZoneInfo
+
+        chile = ZoneInfo("America/Santiago")
+        local = self.reloj().replace(tzinfo=UTC).astimezone(chile)
+        manana = datetime.combine(local.date() + timedelta(days=1), time.min, tzinfo=chile)
+        return manana.astimezone(UTC).replace(tzinfo=None)
 
 
 def _registrar_detalle(db: Session, hoy: date) -> None:
@@ -459,7 +468,8 @@ async def procesar_busqueda(
     cap is exhausted. Ends ``lista`` only when every tribunal succeeded; ``incompleta`` when the
     rest exhausted their attempts. Slow pace (S22): jittered pauses between tribunals and
     before each detail, and an hourly budget of PJUD actions; when spent the search stays
-    ``en_curso`` with ``pausa_hasta`` at the start of the next hour.
+    ``en_curso`` with ``pausa_hasta`` at the start of the next hour. The daily cap works the same
+    way, pausing until the next 00:00 Chile time (S25).
     """
     hoy = hoy or _chile_today()
     ahora_dado = ahora is not None
@@ -505,6 +515,8 @@ async def procesar_busqueda(
                 break
             continue
         if not completo:
+            b.estado = "en_curso"
+            b.pausa_hasta = ritmo.proxima_medianoche()  # S25: daily cap = pause until next Chile midnight
             db.commit()
             resumen["tope"] = True
             return resumen

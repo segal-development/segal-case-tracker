@@ -121,7 +121,11 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **S24.3 Monto.** Parsed at save from the demand text: the main amount claimed ("la suma de $ 1.234.567" or similar, CLP). Exported as a number. Empty if not found; never guessed.
   - **S24.4 Backfill of causas already saved.** The station completes RUT, PJUD token and monto for saved causas that lack them, re-opening each in PJUD, counted inside the hourly action budget (S22) and after the active search's own work; resumable; idempotent.
 
+- **S25 — Daily cap shows as a pause** (L23). When a search stops because the daily cap of modal/PDF reads (`PUBLICO_FECHA_MAX_DETALLES`) is spent, it stays `en_curso` and `pausa_hasta` is set to the next 00:00 Chile time (stored naive UTC, like the hourly pause). The page then reads "En pausa hasta mañana 00:00" (S23) instead of "En curso". Not a failure; tribunal not marked failed; it resumes on its own after midnight.
+
 ## Tasks
+
+- [ ] **T25** — S25: set `pausa_hasta` to next Chile midnight when the daily detail cap stops a search; tests.
 
 - [ ] **T24** — S24.1–S24.4 backend: migration 099 (party RUTs, PJUD doc token, monto), capture at save, monto parser, export 9 columns with RUT switch, public `/pdf/{id}` auto-POST page, station backfill inside the S22 budget.
 
@@ -268,6 +272,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - PJUD footprint on 30/11 from 18:00 to 23:00 was 228–373 requests/h, against the usual ~200.
 - **L20 (01/12, Marcelo, verbatim):** "Y APARTE... SI ES NECESARIO RELENTIZAR LA BUSQUEDA... ES DECIR SI SE SELECCIONA ALGO.. QUE DEMORE HASTA 12 HORAS EN TRAER LOS DATOS SI ES NECESARIO PARA NO TENER PROBLEMAS"
   - Context: the station outage of 30/11–01/12 was the 5G link throttled to ~30 KB/s (speed test 29,656 B/s), most likely a data cap.
+- **L23 (03/12 18:00, Marcelo):** "desde las 15:00 que sigue pegado en lo mismo y ahora son las 18:00" — search #4 had hit the daily cap of 400 at ~13:00 while the page said "En curso". Chose: let it resume at midnight and fix the notice.
 - **L22 (02/12, Marcelo):** "hay que cambiar un poco el excel de descarga por estos: Rut Demandado, Nombre Demandado, Rut Demandante, Nombre Demandante, URL PDF, Monto, Rol, tribunal, fecha". Choices: RUT stored for Excel only, enabled when Carla confirms; PDF link without storing the PDF, test first ("Es que no hay otra manera de no guardar esos PDFs pero si obtener los links? Si es solo para la descarga"); complete old causas slowly.
 - **L21 (01/12 17:00, Marcelo):** about search #4, paused by hand until 02/12 11:38, the page said "En curso". Agreed ("Dale") to show it as paused.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).
