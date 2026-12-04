@@ -53,11 +53,11 @@ def _pausar(db, *, desde_ahora_s):
     db.commit()
 
 
-def _historial(db, estados):
+def _historial(db, estados, horas_atras=0.5):
     lawyer = Lawyer(rut="1-9", name="L", email="l@x.cl")
     db.add(lawyer)
     db.flush()
-    base = datetime(2026, 11, 25, 0, 0)
+    base = datetime.utcnow() - timedelta(hours=horas_atras)
     for i, estado in enumerate(estados):  # oldest first
         db.add(SyncHistory(lawyer_id=lawyer.id, competencia="civil", status=estado,
                            started_at=base + timedelta(minutes=i)))
@@ -195,6 +195,15 @@ async def test_search_skips_when_the_last_three_syncs_failed(db, caplog):
 async def test_search_runs_again_once_a_sync_completed(db):
     _pendiente(db)
     _historial(db, ["failed", "failed", "failed", "completed"])
+    run = AsyncMock(return_value={})
+    await _hook(db, run)
+    run.assert_called_once()
+
+
+async def test_old_failures_do_not_block_the_search_forever(db):
+    # Verifier B1: if syncs stop running, stale failures must not stall the search.
+    _pendiente(db)
+    _historial(db, ["failed", "failed", "failed"], horas_atras=7)
     run = AsyncMock(return_value={})
     await _hook(db, run)
     run.assert_called_once()

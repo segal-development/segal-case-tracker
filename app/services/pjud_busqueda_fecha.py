@@ -190,11 +190,17 @@ SEGUIMIENTO_FALLOS_SEGUIDOS = 3
 
 
 def seguimiento_fallando(db: Session) -> bool:
-    """True when the last 3 sync runs on the station all ended ``failed`` (tracking unhealthy)."""
+    """True when the last 3 sync runs of the last 6 hours all ended ``failed``.
+
+    Only recent runs count, so stale failures (syncs that stopped running) never stall the
+    search forever.
+    """
     from app.models.sync_history import SyncHistory
 
+    desde = datetime.utcnow() - timedelta(hours=6)
     ultimos = (
         db.query(SyncHistory.status)
+        .filter(SyncHistory.started_at >= desde)
         .order_by(SyncHistory.started_at.desc(), SyncHistory.id.desc())
         .limit(SEGUIMIENTO_FALLOS_SEGUIDOS)
         .all()

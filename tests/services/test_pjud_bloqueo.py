@@ -35,9 +35,24 @@ def test_detects_the_f5_rejection_page():
     assert pb.es_pagina_rechazo(REJECTION_HTML)
 
 
-def test_detects_either_phrase_with_accents_and_case():
-    assert pb.es_pagina_rechazo("LA URL SOLICITADA HA SIDO RECHAZADA")
-    assert pb.es_pagina_rechazo("<p>Su número de soporte es: 99</p>")
+def test_detects_both_phrases_with_accents_and_case():
+    assert pb.es_pagina_rechazo("LA URL SOLICITADA HA SIDO RECHAZADA. Su Número de soporte es: 99")
+
+
+def test_one_phrase_alone_is_not_a_rejection():
+    # Verifier: a resolution or a help footer may contain one of the phrases.
+    assert pb.es_pagina_rechazo("La URL solicitada ha sido rechazada") is False
+    assert pb.es_pagina_rechazo("<p>Su número de soporte es: 99</p>") is False
+
+
+def test_causa_page_quoting_the_phrases_is_not_a_rejection():
+    # A real PJUD page is large; the F5 page is a few hundred bytes.
+    causa = (
+        "<html><body><table>" + "<tr><td>Resolución del tribunal</td></tr>" * 200
+        + "<tr><td>La URL solicitada ha sido rechazada por el tribunal. "
+        "Su numero de soporte es 123</td></tr></table></body></html>"
+    )
+    assert pb.es_pagina_rechazo(causa) is False
 
 
 @pytest.mark.parametrize("value", ["", None, 42, "<html>Mis causas</html>", "Oficina Judicial Virtual"])

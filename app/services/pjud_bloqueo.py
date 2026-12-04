@@ -28,12 +28,20 @@ _ACENTOS = str.maketrans("áéíóúüñÁÉÍÓÚÜÑ", "aeiouunaeiouun")
 _pendiente = False
 
 
+# The F5 page is a few hundred bytes (216 seen live 04/12); a real PJUD page is tens of KB.
+_MAX_LARGO_RECHAZO = 3000
+
+
 def es_pagina_rechazo(contenido) -> bool:
-    """True when *contenido* (HTML or title) is the F5 "request rejected" page."""
-    if not isinstance(contenido, str) or not contenido:
+    """True when *contenido* is the F5 "request rejected" page: both phrases on a tiny page.
+
+    A single phrase, or both inside a normal-size page (e.g. a resolution quoting them), is
+    not a rejection: a false positive would pause all tracking for hours.
+    """
+    if not isinstance(contenido, str) or not contenido or len(contenido) > _MAX_LARGO_RECHAZO:
         return False
     texto = " ".join(contenido.translate(_ACENTOS).lower().split())
-    return any(m in texto for m in _MARCADORES)
+    return all(m in texto for m in _MARCADORES)
 
 
 def marcar_rechazo() -> None:
