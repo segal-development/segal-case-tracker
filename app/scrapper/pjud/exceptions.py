@@ -223,3 +223,49 @@ class TransientNavigationError(PJUDError):
         super().__init__(message)
         self.url = url
         self.reason = reason
+
+
+class PJUDBlockedError(ShapeChallengeError):
+    """PJUD answered with the F5 rejection page ("La URL solicitada ha sido rechazada").
+
+    A station-wide block on the egress IP: it subclasses ``ShapeChallengeError`` so every
+    existing handler already refuses to re-login or retry. The scheduler turns it into the
+    global pause (``pjud_bloqueo_hasta``).
+    """
+
+    def __init__(self, url: str = "", looks_like_login: bool = False):
+        super().__init__(
+            url=url,
+            jquery_present=False,
+            looks_like_login=looks_like_login,
+            marker="F5 rejection page",
+        )
+        self.message = (
+            f"PJUD rejected the connection (F5 rejection page). url={url}. "
+            "Treat as a PJUD block: every PJUD job pauses."
+        )
+        self.args = (self.message,)
+
+
+def raise_if_rejected(content, url: str = "") -> None:
+    """Raise ``PJUDBlockedError`` when *content* is the F5 rejection page; else do nothing."""
+    from app.services import pjud_bloqueo
+
+    if pjud_bloqueo.es_pagina_rechazo(content):
+        raise_rejected(url)
+
+
+def raise_rejected(url: str = "") -> None:
+    """Mark the rejection for the scheduler and raise ``PJUDBlockedError``."""
+    from app.services import pjud_bloqueo
+
+    pjud_bloqueo.marcar_rechazo()
+    exc = PJUDBlockedError(url=url or "")
+    exc._pjud_counted = True  # type: ignore[attr-defined]
+    try:
+        from app.services import pjud_metrics
+
+        pjud_metrics.record_rejection(pjud_metrics.KIND_SHAPE, "rechazo")
+    except Exception:  # noqa: BLE001, S110 — measurement only
+        pass
+    raise exc

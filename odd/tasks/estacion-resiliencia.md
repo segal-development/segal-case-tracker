@@ -15,7 +15,7 @@ What happened on 04/12/2026: the PJUD started rejecting the 5G connection ("La U
 
 ## Tasks
 
-- [ ] **T1** — S1 + S2: block detection, global pause (`pjud_bloqueo_hasta` goal), Telegram alert, the search skips when tracking is unhealthy. Backend + scraper + scheduler + tests.
+- [x] **T1** — S1 + S2: block detection, global pause (`pjud_bloqueo_hasta` goal), Telegram alert, the search skips when tracking is unhealthy. Backend + scraper + scheduler + tests.
 - [ ] **T2** — S3.1 + S3.2 + S3.3: pacing defaults, modal-only during the search with PDF in the backfill, single search with fallback. Service + scraper + tests.
 - [x] **T3** — S4: launcher in the repo, installer from the Mac, docs.
 - [ ] **T4** — S5: remove the env overrides on the station (via the S4 installer) after T2 is deployed.

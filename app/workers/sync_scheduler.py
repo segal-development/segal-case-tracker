@@ -33,6 +33,7 @@ from app.scrapper.pjud.exceptions import (
     InvalidCredentialsError,
     LoginPageError,
     PartialListingError,
+    PJUDBlockedError,
     SessionNotAuthenticatedError,
     ShapeChallengeError,
 )
@@ -512,6 +513,42 @@ INCORPORACION_VENTANA_REINICIO_INICIO = time(3, 30)
 INCORPORACION_VENTANA_REINICIO_FIN = time(4, 30)
 
 
+def _pjud_en_pausa(db: Session, job: str) -> bool:
+    """S1: True (and a log line) while the PJUD rejection pause is active. Checked before any browser."""
+    try:
+        from app.services import pjud_bloqueo
+
+        if pjud_bloqueo.en_pausa(db):
+            hasta = datetime.fromtimestamp(pjud_bloqueo.bloqueado_hasta(db), ZoneInfo("America/Santiago"))
+            logger.info("%s skipped: pausa por rechazo del PJUD hasta %s", job, hasta.strftime("%H:%M"))
+            return True
+    except Exception:
+        db.rollback()
+        logger.exception("PJUD pause check failed (non-fatal)")
+    return False
+
+
+async def _atender_rechazo_pjud(db: Session, exc: Optional[BaseException] = None) -> None:
+    """S1: after a PJUD job, start the global pause if the F5 rejection page was seen.
+
+    Triggers on ``exc`` being a ``PJUDBlockedError`` or on the scraper's pending marker (the
+    detail phase swallows the exception into its batch errors). One alert per block.
+    SAFE-FAIL: never raises.
+    """
+    try:
+        from app.services import egress_guard, pjud_bloqueo
+
+        visto = pjud_bloqueo.consumir_rechazo()
+        if not (visto or isinstance(exc, PJUDBlockedError)):
+            return
+        cached = getattr(egress_guard, "_cache", None)
+        ip = cached[1][1] if cached else None
+        pjud_bloqueo.registrar_bloqueo(db, ip=ip)
+    except Exception:
+        db.rollback()
+        logger.exception("PJUD block registration failed (non-fatal)")
+
+
 async def _maybe_run_sysgal_incorporacion(db: Session) -> None:
     """Consume the Sysgal incorporation queue between lawyer units (SAFE-FAIL, egress-guarded).
 
@@ -524,6 +561,8 @@ async def _maybe_run_sysgal_incorporacion(db: Session) -> None:
 
         if app_settings.get_ritmo(db)["por_dia"] <= 0:
             return  # OFF (default): no egress lookup, no PJUD, nothing
+        if _pjud_en_pausa(db, "Sysgal incorporacion"):
+            return
         if (
             INCORPORACION_VENTANA_REINICIO_INICIO
             <= _chile_now().time()
@@ -541,8 +580,10 @@ async def _maybe_run_sysgal_incorporacion(db: Session) -> None:
         if firm is None:
             return
         await run_incorporacion(db, firm.fetch)
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        if isinstance(exc, PJUDBlockedError):
+            await _atender_rechazo_pjud(db, exc)
         logger.exception("Sysgal incorporacion failed (non-fatal)")
     finally:
         if firm is not None:
@@ -624,6 +665,8 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
     if INCORPORACION_VENTANA_REINICIO_INICIO <= now.time() < INCORPORACION_VENTANA_REINICIO_FIN:
         logger.info("Publico fecha skipped: ventana de reinicio de la estación 03:30-04:30")
         return
+    if _pjud_en_pausa(db, "Publico fecha"):
+        return
     _publico_busy = True
     try:
         from app.services import pjud_busqueda_fecha as svc
@@ -636,14 +679,19 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
         )
         if not pendiente and not backfill and not _catalogo_due(db):
             return
+        if svc.seguimiento_fallando(db):
+            logger.info("Publico fecha skipped: el seguimiento está fallando (últimos 3 syncs failed)")
+            return
         allowed, ip, reason = await asyncio.to_thread(egress_allowed)
         if not allowed:
             logger.warning("Publico fecha skipped: egress %s (ip=%s)", reason, ip or "desconocida")
             return
         stats = await _run_publico_busqueda(db)
         logger.info("Publico fecha: %s", stats)
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        if isinstance(exc, PJUDBlockedError):
+            await _atender_rechazo_pjud(db, exc)
         logger.exception("Publico fecha failed (non-fatal)")
     finally:
         _publico_busy = False
@@ -1403,6 +1451,7 @@ async def sync_lawyer_cases(
 
     except Exception as e:
         logger.error(f"Failed to sync {competencia} for lawyer {lawyer_id}: {e}")
+        await _atender_rechazo_pjud(db, e)
 
         # Record failed sync (S3-T8: explicitly set cases_found=0 so the column
         # is never NULL/unset on a failure path).
@@ -1660,6 +1709,11 @@ async def _run_sync_cycle(timer: CycleTimer):
             # the next iteration opens a clean connection instead of the
             # whole cycle failing on a shared, poisoned session.
             work_db = SessionLocal()
+            # S1: while the PJUD rejection pause is active, no unit opens a browser.
+            if _pjud_en_pausa(work_db, f"Lawyer {lawyer_id} {competencia}"):
+                results["skipped"] += 1
+                work_db.close()
+                continue
             from app.services import pjud_metrics as _pm
             _pm_token = _pm.set_lawyer(lawyer_id)
             try:
@@ -1705,6 +1759,8 @@ async def _run_sync_cycle(timer: CycleTimer):
                 # PJUD footprint counters: flush at every lawyer-unit boundary.
                 _flush_unit_metrics()
                 _pm.reset_lawyer(_pm_token)
+                # S1: the F5 rejection page may have been swallowed by the detail batch.
+                await _atender_rechazo_pjud(work_db)
                 # Sysgal incorporation: after the unit's batch ended, never inside it.
                 await _maybe_run_sysgal_incorporacion(work_db)
                 # Remote soft reset: the unit's batch is over (also on `continue`), never mid-case.
