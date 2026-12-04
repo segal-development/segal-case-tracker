@@ -26,6 +26,7 @@ from app.scrapper.pjud.base import (
     PJUD_BASE_URL,
 )
 from app.scrapper.pjud.exceptions import (
+    raise_if_rejected,
     ConsultaSessionExpired,
     DetailEmptyError,
     DocumentTokenExpiredError,
@@ -973,6 +974,7 @@ class CivilScraper(PJUDBaseScraper):
             raise ScrapingError(f"Download failed with status {result['error']}")
         
         pdf_bytes = bytes(result['data'])
+        raise_if_rejected(pdf_bytes[:4000].decode("latin-1"), url)
         logger.info(f"Downloaded {result['size']} bytes")
         
         if output_path:
@@ -1054,7 +1056,7 @@ async () => {
     const r = await fetch(""" + f'"{url}"' + r""", { credentials: 'include' });
     const ct = (r.headers.get('content-type') || '').toLowerCase();
     if (r.status === 404 || ct.includes('text/html')) {
-        return { expired: true, status: r.status, ct: ct };
+        return { expired: true, status: r.status, ct: ct, body: (await r.text()).slice(0, 4000) };
     }
     if (!r.ok) {
         return { error: true, status: r.status };
@@ -1067,6 +1069,7 @@ async () => {
         result = await page.evaluate(js)
 
         if result.get("expired"):
+            raise_if_rejected(result.get("body"), url)
             raise DocumentTokenExpiredError(
                 f"Document token expired or invalid "
                 f"(status={result.get('status')}, ct={result.get('ct')})"

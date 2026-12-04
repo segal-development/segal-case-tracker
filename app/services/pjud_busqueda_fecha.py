@@ -27,6 +27,7 @@ from app.models.demanda_publica import DemandaPublica
 from app.models.revision_publica import CausaRevisada, TribunalDiaRevisado
 from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
+from app.scrapper.pjud.exceptions import PJUDBlockedError
 from app.services import demanda_estructura as de
 from app.services.pdf_text import extraer_texto_pdf
 
@@ -184,6 +185,29 @@ def _registrar_detalle(db: Session, hoy: date) -> None:
 
 
 # --- tribunal catalogue (S10) ------------------------------------------------------------------
+#: S2: the search waits while this many of the latest sync runs ended ``failed``.
+SEGUIMIENTO_FALLOS_SEGUIDOS = 3
+
+
+def seguimiento_fallando(db: Session) -> bool:
+    """True when the last 3 sync runs of the last 6 hours all ended ``failed``.
+
+    Only recent runs count, so stale failures (syncs that stopped running) never stall the
+    search forever.
+    """
+    from app.models.sync_history import SyncHistory
+
+    desde = datetime.utcnow() - timedelta(hours=6)
+    ultimos = (
+        db.query(SyncHistory.status)
+        .filter(SyncHistory.started_at >= desde)
+        .order_by(SyncHistory.started_at.desc(), SyncHistory.id.desc())
+        .limit(SEGUIMIENTO_FALLOS_SEGUIDOS)
+        .all()
+    )
+    return len(ultimos) == SEGUIMIENTO_FALLOS_SEGUIDOS and all(s == "failed" for (s,) in ultimos)
+
+
 def catalogo_vencido(db: Session, ahora: datetime | None = None) -> bool:
     """True when the catalogue is empty or its newest row is older than 7 days."""
     ultimo = db.query(func.max(TribunalPublico.actualizado_at)).scalar()
@@ -382,7 +406,7 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
             _vincular(db, b, d.id)
             _upsert_revision(db, fila, tiene_abogado=False, demanda_id=d.id)
             b.guardadas += 1
-        except _SinPresupuestoHora:
+        except (_SinPresupuestoHora, PJUDBlockedError):
             raise
         except IntegrityError:
             db.rollback()  # stored concurrently: same causa, never twice
@@ -504,6 +528,9 @@ async def procesar_busqueda(
             db.commit()
             resumen["tope_hora"] = True
             return resumen
+        except PJUDBlockedError:
+            db.rollback()  # PJUD block (S1): not the search's fault; the scheduler pauses
+            raise
         except Exception as exc:
             db.rollback()
             b = db.get(BusquedaPublica, b.id)
@@ -603,6 +630,9 @@ async def completar_pendientes(
         except _SinPresupuestoHora:
             resumen["tope_hora"] = True
             break
+        except PJUDBlockedError:
+            db.rollback()
+            raise
         except Exception as exc:
             db.rollback()
             logger.warning("Publico fecha backfill: search failed (%s)", _error_text(exc))
@@ -635,6 +665,9 @@ async def completar_pendientes(
             except _SinPresupuestoHora:
                 resumen["tope_hora"] = True
                 break
+            except PJUDBlockedError:
+                db.rollback()
+                raise
             except Exception as exc:
                 db.rollback()
                 logger.warning("Publico fecha backfill: row failed (%s)", _error_text(exc))

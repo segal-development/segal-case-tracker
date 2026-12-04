@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
+from app.scrapper.pjud.exceptions import raise_if_rejected
+
 logger = logging.getLogger(__name__)
 
 PUBLICO_INDEX_URL = "https://oficinajudicialvirtual.pjud.cl/indexN.php"
@@ -234,12 +236,21 @@ class PublicoFechaDriver:
         await self._limiter("list")
         page = self._page
         await page.goto(PUBLICO_INDEX_URL, wait_until="domcontentloaded")
+        await self._raise_if_rejected()
         await self._pause()
         await page.evaluate("accesoConsultaCausas()")
         await page.wait_for_selector("#formConsultaFec", state="attached", timeout=30000)
         await page.click("a[href='#BusFecha']")
         await page.select_option("#fecCompetencia", COMPETENCIA_CIVIL)
         self._ready = True
+
+    async def _raise_if_rejected(self) -> None:
+        """S1: raise ``PJUDBlockedError`` when the loaded page is the F5 rejection page."""
+        try:
+            html = await self._page.content()
+        except Exception:  # noqa: BLE001 — a page that cannot be read is not evidence
+            return
+        raise_if_rejected(html, getattr(self._page, "url", "") or PUBLICO_INDEX_URL)
 
     async def listar_tribunales(self, corte: str) -> list[tuple[str, str]]:
         """``(value, name)`` of #fecTribunal for a corte, skipping placeholders."""
