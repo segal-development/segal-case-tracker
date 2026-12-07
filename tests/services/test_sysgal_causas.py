@@ -10,7 +10,9 @@ from app.models.lawyer import Lawyer
 from app.models.sysgal_causa import SysgalCausa
 from app.models.sysgal_usuario import SysgalUsuario
 from app.services.sysgal_causas import sync_sysgal_causas, sysgal_owner_by_case
-from app.services.sysgal_client import SysgalCausaDTO, SysgalUsuarioDTO
+from app.services.sysgal_client import SysgalCausaDTO, SysgalError, SysgalUsuarioDTO
+
+import app.services.sysgal_causas as mod
 
 
 class FakeClient:
@@ -654,3 +656,48 @@ class TestFullLoadRobustness:
         assert spy["failed"] == 1
         assert db.query(SysgalCausa).count() == 5
         assert (stats["causas"], stats["nuevas"], stats["sin_calce"]) == (5, 5, 5)
+
+
+class CursorClient:
+    """Honours actualizado_desde (>=) like Sysgal; can fail after N items (HTTP error mid pagination)."""
+
+    def __init__(self, causas, fail_after=None):
+        self._causas, self.fail_after = list(causas), fail_after
+
+    def usuarios(self):
+        return []
+
+    def iter_causas(self, **kw):
+        since = kw.get("actualizado_desde")
+        for i, c in enumerate(c for c in self._causas if since is None or c.updated_at >= since):
+            if self.fail_after is not None and i == self.fail_after:
+                raise SysgalError("Sysgal unavailable after retry (HTTP 502)")
+            yield c
+
+
+class TestPartialFailure:  # S9 full load in batches — verifier B1, B2
+    def test_next_incremental_sync_does_not_skip_causas(self, db, lawyer, court, monkeypatch):
+        monkeypatch.setattr(mod, "CAUSAS_COMMIT_BATCH", 2)
+        causas = [_causa(10, rol="C-10-2026", updated=datetime(2026, 12, 6)),
+                  _causa(11, rol="C-11-2026", updated=datetime(2026, 1, 1)),
+                  _causa(12, rol="C-12-2026", updated=datetime(2026, 1, 1)),
+                  _causa(13, rol="C-13-2026", updated=datetime(2026, 1, 1))]
+        with pytest.raises(SysgalError):
+            sync_sysgal_causas(db, CursorClient(causas, fail_after=2), full=True)
+        db.rollback()
+        sync_sysgal_causas(db, CursorClient(causas))
+        assert sorted(r.sysgal_id for r in db.query(SysgalCausa).all()) == [10, 11, 12, 13]
+
+    def test_committed_terminada_flip_is_not_lost(self, db, lawyer, court, monkeypatch):
+        monkeypatch.setattr(mod, "CAUSAS_COMMIT_BATCH", 1)
+        case = _case(db, lawyer, court)
+        db.commit()
+        sync_sysgal_causas(db, CursorClient([_causa(10, estado="activa")]))
+        changed = [_causa(10, estado="terminada", updated=datetime(2026, 12, 6)),
+                   _causa(11, rol="C-11-2026", updated=datetime(2026, 12, 6))]
+        with pytest.raises(SysgalError):
+            sync_sysgal_causas(db, CursorClient(changed, fail_after=1))
+        db.rollback()
+        sync_sysgal_causas(db, CursorClient(changed))
+        db.expire_all()
+        assert case.terminada_en_sysgal is True

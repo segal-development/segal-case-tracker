@@ -55,24 +55,77 @@ def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) ->
     usuarios = list(client.usuarios())
     stats["usuarios"] = _commit_with_retry(db, lambda: _upsert_usuarios(db, usuarios, now))
 
-    since: Optional[datetime] = None if full else db.query(func.max(SysgalCausa.sysgal_updated_at)).scalar()
+    since: datetime | None = None if full else _cursor(db)
     kwargs = {"actualizado_desde": since} if since else {}
 
-    causas = iter(client.iter_causas(**kwargs))
-    while batch := list(islice(causas, CAUSAS_COMMIT_BATCH)):
-        # Counted only once the batch is committed: a retried batch never counts twice.
-        batch_stats = _commit_with_retry(db, lambda batch=batch: _upsert_causas(db, batch, now))
-        for key in _STAT_KEYS:
-            stats[key] += batch_stats[key]
-
-    clear_case_scope_cache()  # belt and braces: ownership may now come from these links
-    stats["reenlazadas"] = _rematch_safely(db)
-    clear_case_scope_cache()
+    completo = False
+    try:
+        causas = iter(client.iter_causas(**kwargs))
+        while batch := list(islice(causas, CAUSAS_COMMIT_BATCH)):
+            # Counted only once the batch is committed: a retried batch never counts twice.
+            batch_stats = _commit_with_retry(db, lambda batch=batch: _upsert_causas(db, batch, now))
+            for key in _STAT_KEYS:
+                stats[key] += batch_stats[key]
+        completo = True
+    finally:
+        # Batches already committed must still reach the cases (terminada flag, matriz, semáforo,
+        # contrato_estado), even when a later batch failed: the next sync's "before" state already
+        # includes them and would never see the change again.
+        if not completo:
+            db.rollback()
+            _cursor_tras_fallo(db, since)
+        clear_case_scope_cache()  # belt and braces: ownership may now come from these links
+        stats["reenlazadas"] = _rematch_safely(db)
+        clear_case_scope_cache()
+        _reclassify_changed(db, inputs_before, terminadas_before)
+        # New/changed/relinked causas change which RUT is each case's client: refresh contrato_estado.
+        recompute_safely(db)
+    # The incremental cursor only moves after a complete run: a partial run (rows committed in id
+    # order, not date order) must not make the next incremental skip the causas it never reached.
+    _guardar_cursor(db)
     logger.info("Sysgal causas sync done: %s", stats)
-    _reclassify_changed(db, inputs_before, terminadas_before)
-    # New/changed/relinked causas change which RUT is each case's client: refresh contrato_estado (writes diffs only).
-    recompute_safely(db)
     return stats
+
+
+KEY_CURSOR = "sysgal_causas_cursor"
+
+
+def _cursor(db: Session) -> datetime | None:
+    """Incremental cursor: saved after the last complete run; before any, the newest row we hold."""
+    from app.services import app_settings
+
+    epoch = app_settings.get_int(db, KEY_CURSOR, 0)
+    if epoch == CURSOR_TODO:  # the last run broke off: fetch everything again
+        return None
+    if epoch > 0:
+        return datetime.utcfromtimestamp(epoch)
+    return db.query(func.max(SysgalCausa.sysgal_updated_at)).scalar()
+
+
+CURSOR_TODO = -1
+
+
+def _cursor_tras_fallo(db: Session, since: datetime | None) -> None:
+    """Keep the cursor where this run started (full run → everything), never past unreached causas."""
+    from app.services import app_settings
+
+    try:
+        valor = CURSOR_TODO if since is None else int((since - datetime(1970, 1, 1)).total_seconds())
+        app_settings.set_int(db, KEY_CURSOR, valor)
+        db.commit()
+    except Exception:  # never mask the original failure
+        db.rollback()
+        logger.exception("Sysgal causas: could not keep the cursor after a partial run")
+
+
+def _guardar_cursor(db: Session) -> None:
+    from app.services import app_settings
+
+    newest = db.query(func.max(SysgalCausa.sysgal_updated_at)).scalar()
+    if newest is None:
+        return
+    app_settings.set_int(db, KEY_CURSOR, int((newest - datetime(1970, 1, 1)).total_seconds()))
+    db.commit()
 
 
 _T = TypeVar("_T")
