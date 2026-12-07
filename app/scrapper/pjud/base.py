@@ -45,7 +45,10 @@ from app.scrapper.pjud.exceptions import (
     SessionNotAuthenticatedError,
     ShapeChallengeError,
     TransientNavigationError,
+    raise_if_rejected,
+    raise_rejected,
 )
+from app.services.pjud_bloqueo import es_pagina_rechazo
 
 
 logger = logging.getLogger(__name__)
@@ -416,6 +419,7 @@ class _MisCausasDiagnostics:
     content_len: int
     is_shape_challenge: bool
     shape_marker: str
+    is_rejected: bool = False
 
 
 @dataclass
@@ -1017,6 +1021,12 @@ class PJUDBaseScraper(ABC):
             maybe_probe_name_resolution(str(nav_exc), PJUD_HOME_URL)
             raise
 
+        try:
+            home_html = await self._safe_page_content(page)
+        except Exception:  # noqa: BLE001 — the probe must never break the login
+            home_html = ""
+        raise_if_rejected(home_html, page.url)
+
         token = await self._generate_recaptcha_token(
             page, RECAPTCHA_SITEKEY, RECAPTCHA_ACTION_LOGIN
         )
@@ -1274,7 +1284,11 @@ class PJUDBaseScraper(ABC):
         diag: Optional[_MisCausasDiagnostics] = None
         if not has_fn:
             diag = await self._miscausas_diagnostics(page)
-            if not diag.is_shape_challenge and not diag.looks_like_login:
+            if (
+                not diag.is_shape_challenge
+                and not diag.looks_like_login
+                and not diag.is_rejected
+            ):
                 total = len(MISCAUSAS_RELOAD_BACKOFF_SECONDS)
                 for attempt, delay in enumerate(MISCAUSAS_RELOAD_BACKOFF_SECONDS, start=1):
                     logger.warning(
@@ -1300,7 +1314,7 @@ class PJUDBaseScraper(ABC):
                         )
                         break
                     diag = await self._miscausas_diagnostics(page)
-                    if diag.is_shape_challenge or diag.looks_like_login:
+                    if diag.is_shape_challenge or diag.looks_like_login or diag.is_rejected:
                         break
 
         if has_fn:
@@ -1343,6 +1357,8 @@ class PJUDBaseScraper(ABC):
             f"url={diag.url}, jquery={diag.jquery_present}, login_page={diag.looks_like_login}, "
             f"content_len={diag.content_len}, nav_error={nav_error_text[:120]!r}"
         )
+        if diag.is_rejected:
+            raise_rejected(diag.url)
         if diag.is_shape_challenge:
             raise _counted_shape("list", ShapeChallengeError(
                 url=diag.url,
@@ -1430,6 +1446,7 @@ class PJUDBaseScraper(ABC):
             content_len=len(page_content),
             is_shape_challenge=is_shape,
             shape_marker=shape_marker,
+            is_rejected=es_pagina_rechazo(page_content),
         )
     
     # ========================================================================
@@ -1675,6 +1692,7 @@ class PJUDBaseScraper(ABC):
         - ``TransientNavigationError`` — anything else → backoff retries, no
           re-auth.
         """
+        raise_if_rejected(detail_html, url)
         size = len(detail_html)
         snippet = visible_text(detail_html, 300)
         is_shape, marker = detect_shape_challenge(detail_html, url)
