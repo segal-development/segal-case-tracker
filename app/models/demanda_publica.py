@@ -1,12 +1,24 @@
 """DemandaPublica — civil causa found via PJUD's public "Búsqueda por Fecha" with no demandado lawyer.
 
-Only the extracted demand text is stored, never the PDF. UNIQUE(rol, tribunal).
+The extracted demand text is stored here; the PDF itself lives in the storage service under
+``demandas-publicas/<id>.pdf`` (S27, deleted by the bucket lifecycle after 90 days). UNIQUE(rol, tribunal).
 Deliberately has NO FK to ``cases`` (only the optional ``courts``).
 """
 
 from datetime import datetime
 
-from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 
 from app.core.database import Base
 
@@ -32,7 +44,10 @@ class DemandaPublica(Base):
     vista_at = Column(DateTime, nullable=True)
     # S24: RUTs of the parties ([{rol, nombre, rut}]; Excel only, NEVER returned by the screen
     # endpoints; SQL NULL = not captured yet, [] = reviewed, nothing readable), the PJUD token that
-    # opens the demand (never the PDF) and the claimed amount (CLP).
+    # opened the demand (expires after 1 h; kept for reference only) and the claimed amount (CLP).
     partes_rut = Column(JSON(none_as_null=True), nullable=True)
     pjud_doc_token = Column(Text, nullable=True)
     monto = Column(BigInteger, nullable=True)
+    # S27: storage key of the demand PDF. NULL = not stored yet (the backfill retries it once);
+    # "" = PJUD no longer returns the causa or its PDF stayed unreadable: never retried.
+    pdf_storage_key = Column(Text, nullable=True)

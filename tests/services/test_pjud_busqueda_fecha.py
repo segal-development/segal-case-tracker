@@ -12,6 +12,7 @@ from app.models.demanda_publica import DemandaPublica
 from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
 from app.services import pjud_busqueda_fecha as svc
+from app.services import storage_service
 
 FIX = Path(__file__).resolve().parents[1] / "fixtures" / "pjud_publico"
 TRIB = "1º Juzgado Civil de Santiago"
@@ -58,6 +59,40 @@ class FakeDriver:
         if isinstance(self.pdf, Exception):
             raise self.pdf
         return self.pdf
+
+
+class FakeAlmacen:
+    """In-memory storage backend: the tests never write to disk nor to a bucket (S27.1)."""
+
+    def __init__(self, fallo: "Exception | None" = None):
+        self.objetos: dict[str, bytes] = {}
+        self.tipos: dict[str, str] = {}
+        self.fallo = fallo
+
+    def upload(self, data: bytes, key: str, content_type: str = "application/pdf") -> str:
+        if self.fallo is not None:
+            raise self.fallo
+        self.objetos[key] = data
+        self.tipos[key] = content_type
+        return f"mem://{key}"
+
+    def retrieve(self, key: str) -> bytes:
+        return self.objetos[key]
+
+
+@pytest.fixture(autouse=True)
+def almacen_en_memoria(monkeypatch):
+    """Every module that runs the station imports this fixture: PDFs go to memory, never to disk."""
+    fake = FakeAlmacen()
+    monkeypatch.setattr(storage_service, "get_storage_backend", lambda *a, **k: fake)
+    return fake
+
+
+def almacen() -> FakeAlmacen:
+    """The in-memory backend installed by ``almacen_en_memoria`` for the current test."""
+    fake = storage_service.get_storage_backend()
+    assert isinstance(fake, FakeAlmacen)
+    return fake
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +175,6 @@ async def test_todos_with_empty_catalogue_is_fallida(db):
 @pytest.mark.asyncio
 async def test_stored_fields_pdf_text_and_no_rut(db):
     await _proc(db, FakeDriver(), _busq(db))
-    await svc.completar_pendientes(db, FakeDriver(), hoy=HOY)  # S3.2: the PDF is read by the backfill
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     assert d.tribunal == TRIB
     assert d.caratulado == "BANCO EJEMPLO S.A./FICTICIA TRES"

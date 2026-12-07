@@ -2,9 +2,10 @@
 
 The driver (``PublicoFechaDriver`` or a fake) does all the browsing; this module owns the
 rules (S3 C-only, S4/L8 no defendant lawyer, S5 what is stored, S7 daily cap), the tribunal
-catalogue and the processing of one ``BusquedaPublica`` (S8-S12). The demand PDF is read in
-memory and never stored. The daily modal cap is a ledger kept in a ``BusquedaFechaRun`` row
-per Chile day (corte ``"0"``).
+catalogue and the processing of one ``BusquedaPublica`` (S8-S12). The demand PDF is read right
+after its modal (its PJUD token expires in 1 h) and stored privately through the storage service
+(S27). The daily modal cap is a ledger kept in a ``BusquedaFechaRun`` row per Chile day
+(corte ``"0"``).
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
 from app.scrapper.pjud.exceptions import PJUDBlockedError
 from app.services import demanda_estructura as de
+from app.services import storage_service
 from app.services.pdf_text import extraer_texto_pdf
 
 logger = logging.getLogger(__name__)
@@ -374,8 +376,8 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
                 _upsert_revision(db, fila, tiene_abogado=False, demanda_id=existente[0])
                 db.commit()
                 continue
-            # estacion-resiliencia S3.2: modal only. The PDF text, its structure and the monto are
-            # read later by the backfill (``completar_pendientes``) with the stored token.
+            # S27.1 (replaces estacion-resiliencia S3.2 here): the causa is saved from the modal,
+            # then its PDF is read right away with this modal's token (it expires in 1 h).
             modal = pf.parse_modal(html)
             valor = pf.extraer_valor_demanda(html)
             d = DemandaPublica(
@@ -389,7 +391,7 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
                 corte=pf.CORTES.get(CORTE_TODOS, "Todas las cortes"),
                 caratulado=modal.caratulado or fila.caratulado,
                 fecha_ingreso=fila.fecha,
-                texto_demanda=None,  # NULL = PDF not read yet (picked by the backfill when a token exists)
+                texto_demanda=None,  # NULL = PDF not read yet
                 litigantes=_litigantes_json(litigantes),
                 partes_rut=_partes_rut_json(litigantes),
                 pjud_doc_token=valor or None,
@@ -401,6 +403,8 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
             _vincular(db, b, d.id)
             _upsert_revision(db, fila, tiene_abogado=False, demanda_id=d.id)
             b.guardadas += 1
+            db.commit()  # the causa is saved before its PDF is read: a PDF problem never loses it
+            await _pdf_en_busqueda(db, driver, ritmo, d, valor)
         except (_SinPresupuestoHora, PJUDBlockedError):
             raise
         except IntegrityError:
@@ -684,38 +688,107 @@ async def procesar_busqueda(
     return resumen
 
 
-# --- S24.4 backfill of saved causas ------------------------------------------------------------
+# --- S27.1 demand PDF: read right after its modal, stored privately ----------------------------
+def _como_pdf(data: bytes | None) -> bytes | None:
+    """The bytes when they are a PDF (``%PDF`` header in the first KB), else ``None``."""
+    if not data or b"%PDF" not in data[:1024]:
+        return None
+    return data
+
+
+def _subir_pdf(d: DemandaPublica, data: bytes) -> bool:
+    """Upload the PDF under ``demandas-publicas/<id>.pdf`` and keep its key. False when it failed."""
+    clave = storage_service.demanda_publica_pdf_key(d.id)
+    try:
+        storage_service.get_storage_backend().upload(data, clave, "application/pdf")
+    except Exception as exc:
+        logger.warning("Publico fecha: PDF upload failed, causa kept without PDF (demanda %s, %s)", d.id, _error_text(exc))
+        return False
+    d.pdf_storage_key = clave
+    return True
+
+
+async def _leer_pdf(db: Session, driver, ritmo: _Ritmo, valor: str) -> bytes | None:
+    """Read the demand PDF with a fresh modal token. ``None`` when it failed or is not a PDF.
+
+    The read is counted in the hourly ledger but never blocks: its modal is already paid and the
+    token expires in 1 h. A PJUD block propagates.
+    """
+    ritmo.reservar(db, bloquear=False)
+    try:
+        return _como_pdf(await driver.descargar_demanda(valor))
+    except PJUDBlockedError:
+        raise
+    except Exception as exc:
+        logger.warning("Publico fecha: PDF read failed (%s)", _error_text(exc))
+        return None
+
+
+def _guardar_pdf(d: DemandaPublica, data: bytes) -> bool:
+    """Store the PDF and parse its text, structure and monto (parsed even when the upload failed)."""
+    subido = _subir_pdf(d, data)
+    _aplicar_texto(d, _texto_pdf(data))
+    return subido
+
+
+async def _pdf_en_busqueda(db: Session, driver, ritmo: _Ritmo, d: DemandaPublica, valor: str | None) -> None:
+    """S27.1: PDF of a causa just saved by a search. Unreadable → saved without PDF (backfill retries once)."""
+    if not valor:
+        return
+    data = await _leer_pdf(db, driver, ritmo, valor)
+    if data is None:
+        return
+    _guardar_pdf(d, data)
+    db.commit()
+
+
+# --- S24.4 + S27.4 backfill of saved causas ------------------------------------------------------
+#: ``pdf_storage_key`` of a causa that is done without a PDF: PJUD no longer returns it, or its PDF
+#: stayed unreadable after its one retry. Never retried.
+SIN_PDF = ""
+
+
 def _valor_tribunal(db: Session) -> dict[str, str]:
     """Lower-cased tribunal name -> PJUD value, from the catalogue."""
     return {n.strip().lower(): v for v, n in db.query(TribunalPublico.value, TribunalPublico.nombre).all()}
 
 
-def _pendientes_pjud(db: Session) -> list[tuple[DemandaPublica, str]]:
-    """Causas never read for RUTs (``partes_rut`` NULL) whose tribunal is searchable, oldest first."""
-    valores = _valor_tribunal(db)
-    filas = db.query(DemandaPublica).filter(DemandaPublica.partes_rut.is_(None)).order_by(DemandaPublica.id).all()
-    return [(d, valores[d.tribunal.strip().lower()]) for d in filas if d.tribunal.strip().lower() in valores]
+def _pendiente(d: DemandaPublica) -> bool:
+    """Lacks RUTs or a stored PDF and is not marked done.
 
-
-def _pdf_pendiente_q(db: Session):
-    """S3.2: causas with a PJUD token whose demand PDF was never read (``texto_demanda`` NULL).
-
-    ``partes_rut`` must be set (the modal was read). ``texto_demanda`` = "" means read, nothing
-    readable: never picked again.
+    Done markers: ``pdf_storage_key`` "" (S27.4) and ``partes_rut`` [] (S24.4: PJUD no longer
+    returned it; saved causas always have at least one DDO., so [] never means "no parties").
     """
-    return db.query(DemandaPublica).filter(
-        DemandaPublica.partes_rut.isnot(None),
-        DemandaPublica.pjud_doc_token.isnot(None),
-        DemandaPublica.texto_demanda.is_(None),
+    if d.pdf_storage_key == SIN_PDF or d.partes_rut == []:
+        return False
+    return d.partes_rut is None or d.pdf_storage_key is None
+
+
+def _pendientes_pjud(db: Session) -> list[tuple[DemandaPublica, str]]:
+    """Pending causas (``_pendiente``) with a day and a searchable tribunal, oldest first."""
+    valores = _valor_tribunal(db)
+    filas = (
+        db.query(DemandaPublica)
+        .filter(
+            or_(DemandaPublica.partes_rut.is_(None), DemandaPublica.pdf_storage_key.is_(None)),
+            DemandaPublica.fecha_ingreso.isnot(None),
+        )
+        .order_by(DemandaPublica.id)
+        .all()
     )
+    return [
+        (d, valores[d.tribunal.strip().lower()])
+        for d in filas
+        if _pendiente(d) and d.tribunal.strip().lower() in valores
+    ]
 
 
 def hay_pendientes_backfill(db: Session) -> bool:
-    return bool(_pendientes_pjud(db)) or db.query(_pdf_pendiente_q(db).exists()).scalar()
+    return bool(_pendientes_pjud(db))
 
 
 def backfill_con_presupuesto(db: Session, hoy: date, ahora: datetime | None = None) -> bool:
-    """True when saved causas wait for RUT/token and both the daily and the hourly budgets have room."""
+    """True when saved causas wait for RUT/PDF and both the daily and the hourly budgets have room."""
     tope = int(settings.PUBLICO_MAX_ACCIONES_HORA)
     if presupuesto_restante(db, hoy) <= 0:
         return False
@@ -736,7 +809,7 @@ def _completar_montos(db: Session) -> None:
 def _aplicar_texto(d: DemandaPublica, texto: str | None) -> None:
     """Store the read PDF text and what is derived from it (never overwrites modal data)."""
     texto = texto or None
-    d.texto_demanda = de.limpiar_texto(texto) or ""  # "" = read, nothing readable: never retried
+    d.texto_demanda = de.limpiar_texto(texto) or ""  # "" = PDF read, no text in it
     d.materia = d.materia or de.extraer_materia(texto)
     d.documento_codigo = d.documento_codigo or de.extraer_documento_codigo(texto)
     if not d.petitorio:
@@ -752,7 +825,7 @@ def _texto_pdf(data: bytes | None) -> str | None:
     try:
         return extraer_texto_pdf(data) or ""
     except Exception:
-        logger.warning("Publico fecha backfill: PDF text extraction failed")
+        logger.warning("Publico fecha: PDF text extraction failed")
         return ""
 
 
@@ -778,85 +851,25 @@ async def _filas_vigentes(db, driver, ritmo: _Ritmo, cache: dict, valor: str, fe
     return filas
 
 
-async def _leer_pdfs(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], resumen: dict, estado: dict) -> None:
-    """S3.2: read the demand PDF of saved causas with the stored token, inside the hourly budget.
-
-    No search and no modal when the stored token works. When docu.php gives no PDF (an expired
-    token looks the same), the modal is re-opened ONCE (search of tribunal+day + modal) and the
-    PDF read with its fresh token; still nothing → marked read (``""``) and never retried.
-    """
-    valores = _valor_tribunal(db)
-    cache: dict = {}
-    for d in _pdf_pendiente_q(db).order_by(DemandaPublica.id).all():
-        if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
-            return
-        try:
-            ritmo.reservar(db)
-        except _SinPresupuestoHora:
-            resumen["tope_hora"] = True
-            return
-        await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
-        try:
-            texto = _texto_pdf(await driver.descargar_demanda(d.pjud_doc_token))
-        except PJUDBlockedError:
-            db.rollback()
-            raise
-        except Exception as exc:
-            logger.warning("Publico fecha backfill: PDF read failed, re-opening (%s)", _error_text(exc))
-            texto = None
-        if texto is not None:
-            _aplicar_texto(d, texto)
-            db.commit()
-            resumen["pdfs"] += 1
-            estado["seguidos"] = 0
-            continue
-        valor = valores.get((d.tribunal or "").strip().lower())
-        if valor is None or d.fecha_ingreso is None:
-            _aplicar_texto(d, None)  # cannot be re-opened: nothing more to read
-            db.commit()
-            continue
-        if cap[0] <= 0:
-            resumen["tope"] = True
-            return
-        try:
-            filas = await _filas_vigentes(db, driver, ritmo, cache, valor, d.fecha_ingreso)
-            fila = next((f for f in filas if (f.rol, f.tribunal.strip().lower()) == (d.rol, d.tribunal.strip().lower())), None)
-            nuevo = None
-            if fila is not None:
-                ritmo.reservar(db)
-                cap[0] -= 1
-                _registrar_detalle(db, hoy)
-                await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
-                nuevo = pf.extraer_valor_demanda(await driver.abrir_detalle(fila))
-            data = None
-            if nuevo:
-                d.pjud_doc_token = nuevo
-                ritmo.reservar(db, bloquear=False)  # counted, never blocks: the modal is already paid
-                data = await driver.descargar_demanda(nuevo)
-            _aplicar_texto(d, _texto_pdf(data))
-            db.commit()
-            resumen["pdfs"] += 1 if data else 0
-            estado["seguidos"] = 0
-        except _SinPresupuestoHora:
-            db.rollback()
-            resumen["tope_hora"] = True
-            return
-        except PJUDBlockedError:
-            db.rollback()
-            raise
-        except Exception as exc:
-            _fallo_backfill(db, resumen, estado, exc, "PDF re-open")
+def _marcar_no_devuelta(d: DemandaPublica) -> None:
+    """PJUD no longer returns the causa: nothing more to read, never retried."""
+    if d.partes_rut is None:
+        d.partes_rut = []
+    if d.pdf_storage_key is None:
+        d.pdf_storage_key = SIN_PDF
 
 
 async def completar_pendientes(
     db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None, sleep=None, rng=None, reloj=None
 ) -> dict:
-    """S24.4 + S3.2 backfill of saved causas, inside the S22 hourly budget and the daily modal cap.
+    """S24.4 + S27.4 backfill of saved causas, inside the S22 hourly budget and the daily modal cap.
 
-    1. RUTs and PJUD token of causas never read for them, re-opening each (one search per
-       tribunal+day). A causa the search no longer returns is marked ``[]`` and not retried.
-    2. The demand PDF of causas saved modal-only (token, no text yet): text, structure, monto.
-    Resumable and idempotent. Monto of causas that already have text comes from that text.
+    For each causa lacking RUTs or a stored PDF (``_pendiente``): search its tribunal+day (the
+    answer is reused within the run), re-open the modal, fill the RUTs, and read the PDF right
+    away with the fresh token, then upload and parse it. A causa the search no longer returns, or
+    whose PDF stays unreadable, is marked (``pdf_storage_key`` "") and never retried. An upload
+    failure keeps the row pending and counts as a failure. Resumable and idempotent. Monto of
+    causas that already have text comes from that text, with no PJUD call.
     """
     hoy = hoy or _chile_today()
     ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
@@ -864,65 +877,77 @@ async def completar_pendientes(
     estado = {"seguidos": 0}
     _completar_montos(db)
     cap = [presupuesto_restante(db, hoy)]
-    await _completar_ruts(db, driver, ritmo, hoy, cap, resumen, estado)
-    if not (resumen.get("tope_hora") or resumen.get("tope") or estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS):
-        await _leer_pdfs(db, driver, ritmo, hoy, cap, resumen, estado)
-    return resumen
-
-
-async def _completar_ruts(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], resumen: dict, estado: dict) -> None:
-    """S24.4: RUTs and PJUD token of causas never read for them (``partes_rut`` NULL)."""
-    grupos: dict[tuple[str, date | None], list[DemandaPublica]] = {}
+    grupos: dict[tuple[str, date], list[DemandaPublica]] = {}
     for d, valor in _pendientes_pjud(db):
         grupos.setdefault((valor, d.fecha_ingreso), []).append(d)
+    cache: dict = {}
     for (valor, fecha), demandas in grupos.items():
-        if fecha is None:
-            continue
         if cap[0] <= 0:
             resumen["tope"] = True
-            return
+            return resumen
         try:
-            ritmo.reservar(db)
-            filas = await driver.buscar(CORTE_TODOS, valor, fecha, fecha)
+            filas = await _filas_vigentes(db, driver, ritmo, cache, valor, fecha)
         except _SinPresupuestoHora:
             resumen["tope_hora"] = True
-            return
+            return resumen
         except PJUDBlockedError:
             db.rollback()
             raise
         except Exception as exc:
             _fallo_backfill(db, resumen, estado, exc, "search")
             if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
-                return
+                return resumen
             continue
         por_rol = {(f.rol, f.tribunal.strip().lower()): f for f in filas}
         for d in demandas:
             fila = por_rol.get((d.rol, d.tribunal.strip().lower()))
             if fila is None:
-                d.partes_rut = []  # not returned any more: nothing to read, never retried
+                _marcar_no_devuelta(d)
                 db.commit()
                 continue
             if cap[0] <= 0:
                 resumen["tope"] = True
-                return
+                return resumen
             try:
-                ritmo.reservar(db)
-                cap[0] -= 1
-                _registrar_detalle(db, hoy)
-                await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
-                html = await driver.abrir_detalle(fila)
-                d.partes_rut = _partes_rut_json(pf.parse_litigantes(html))
-                d.pjud_doc_token = d.pjud_doc_token or pf.extraer_valor_demanda(html)
-                db.commit()
-                resumen["completadas"] += 1
-                estado["seguidos"] = 0
+                await _completar_una(db, driver, ritmo, hoy, cap, d, fila, resumen, estado)
             except _SinPresupuestoHora:
+                db.rollback()
                 resumen["tope_hora"] = True
-                return
+                return resumen
             except PJUDBlockedError:
                 db.rollback()
                 raise
             except Exception as exc:
                 _fallo_backfill(db, resumen, estado, exc, "row")
-                if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
-                    return
+            if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
+                return resumen
+    return resumen
+
+
+async def _completar_una(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], d: DemandaPublica, fila,
+                         resumen: dict, estado: dict) -> None:
+    """Re-open one causa: RUTs from the modal, then its PDF at once with the fresh token."""
+    ritmo.reservar(db)  # raises _SinPresupuestoHora before anything is spent
+    cap[0] -= 1
+    _registrar_detalle(db, hoy)
+    await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
+    html = await driver.abrir_detalle(fila)
+    if d.partes_rut is None:
+        d.partes_rut = _partes_rut_json(pf.parse_litigantes(html))
+    nuevo = pf.extraer_valor_demanda(html)
+    d.pjud_doc_token = nuevo or d.pjud_doc_token
+    subido = True
+    if d.pdf_storage_key is None:
+        data = await _leer_pdf(db, driver, ritmo, nuevo) if nuevo else None
+        if data is None:
+            d.pdf_storage_key = SIN_PDF  # unreadable after its one retry: never again
+        else:
+            subido = _guardar_pdf(d, data)
+            resumen["pdfs"] += 1 if subido else 0
+    db.commit()
+    resumen["completadas"] += 1
+    if subido:
+        estado["seguidos"] = 0
+    else:  # the storage failed, not PJUD: the row stays pending and the run brakes after 3
+        resumen["fallos"] += 1
+        estado["seguidos"] += 1

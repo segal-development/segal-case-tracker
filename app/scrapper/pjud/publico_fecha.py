@@ -386,8 +386,8 @@ class PublicoFechaDriver:
     async def descargar_demanda(self, valor: str) -> bytes | None:
         """POST docu.php in-page; bytes are read in chunks. ``None`` when not a PDF.
 
-        The backfill reads PDFs on a fresh page (S3.2), so it first stands on the PJUD page:
-        a fetch from about:blank would be cross-origin.
+        Called right after the modal that issued ``valor`` (its token expires in 1 h, S27.1). On a
+        fresh page it first stands on the PJUD page: a fetch from about:blank would be cross-origin.
         """
         await self._open_form()
         await self._limiter("document")

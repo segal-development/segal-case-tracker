@@ -1,4 +1,4 @@
-"""S24.1-S24.4: capture RUTs/token/monto at save, and the station backfill inside the S22 budget."""
+"""S24.1-S24.4: capture RUTs/token/monto at save, and the station backfill inside the S22 budget (+ S27.4 PDF)."""
 from datetime import date, datetime
 
 import pytest
@@ -9,7 +9,7 @@ from app.models.busqueda_publica import BusquedaPublica
 from app.models.demanda_publica import DemandaPublica
 from app.models.tribunal_publico import TribunalPublico
 from app.services import pjud_busqueda_fecha as svc
-from tests.services.test_pjud_busqueda_fecha import D, H, HOY, TRIB, FakeDriver
+from tests.services.test_pjud_busqueda_fecha import D, H, HOY, TRIB, FakeDriver, almacen_en_memoria  # noqa: F401
 
 AHORA = datetime(2026, 11, 27, 12, 30)  # 09:30 Chile
 
@@ -35,10 +35,7 @@ async def test_capture_at_save_ruts_token_and_monto(db):
     await svc.procesar_busqueda(db, FakeDriver(), _busq(db), hoy=HOY)
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     assert d.pjud_doc_token == "FAKE.JWT.DEMANDA-2"
-    assert d.monto is None  # S3.2: the monto comes from the PDF, read later by the backfill
-    await _bf(db, FakeDriver())
-    db.refresh(d)
-    assert d.monto == 1500000
+    assert d.monto == 1500000  # S27.1: the PDF is read at save again, so is the monto
     assert {"rol": "DDO.", "nombre": "DEMANDADA FICTICIA TRES", "rut": "66666666-6"} in d.partes_rut
     assert {"rol": "DTE.", "nombre": "BANCO EJEMPLO S.A", "rut": "33333333-3"} in d.partes_rut or any(
         p["rut"] == "33333333-3" and p["rol"] == "DTE." for p in d.partes_rut
@@ -86,7 +83,8 @@ async def test_backfill_fills_token_ruts_and_monto_and_is_idempotent(db):
     assert d.pjud_doc_token == "FAKE.JWT.DEMANDA-3"
     assert {p["rut"] for p in d.partes_rut if p["rol"] == "DDO."} == {"88888888-8", "99999999-9"}
     assert d.monto == 2000000
-    assert drv.pdfs == []  # the PDF is never fetched
+    assert drv.pdfs == ["FAKE.JWT.DEMANDA-2", "FAKE.JWT.DEMANDA-3"]  # S27.4: read at once with the fresh token
+    assert d.pdf_storage_key == f"demandas-publicas/{d.id}.pdf"
     assert drv.busquedas == [("0", "259", date(2026, 11, 25), date(2026, 11, 25))]  # one search per tribunal+day
     assert sorted(drv.modales_abiertos) == ["C-1002-2026", "C-1003-2026"]
     drv2 = FakeDriver()
@@ -104,7 +102,8 @@ async def test_backfill_consumes_the_hourly_budget_and_resumes(db, monkeypatch):
     assert r.get("tope_hora") is True
     assert drv.modales_abiertos == ["C-1002-2026"]  # search + one modal = the budget
     run = db.query(BusquedaFechaRun).filter_by(fecha=HOY).one()
-    assert run.contadores["acciones_por_hora"]["2026-11-27T09"] == 2
+    # S27.4: + its PDF, counted but never blocking (the modal is paid, the token expires in 1 h)
+    assert run.contadores["acciones_por_hora"]["2026-11-27T09"] == 3
     assert svc.hay_pendientes_backfill(db) is True
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
     drv2 = FakeDriver()

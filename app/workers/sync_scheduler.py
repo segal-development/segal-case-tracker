@@ -638,8 +638,8 @@ async def _run_publico_busqueda(db: Session) -> dict:
             stats.update(await svc.procesar_busqueda(db, driver, busqueda))
             stats["busqueda_id"] = busqueda.id
         elif busqueda is None and svc.hay_pendientes_backfill(db):
-            # S24.4: the active search has no work this cycle, so complete saved causas (RUT/token)
-            # inside the same hourly/daily budgets.
+            # S24.4 + S27.4: the active search has no work this cycle, so complete saved causas
+            # (RUTs, stored PDF) inside the same hourly/daily budgets.
             stats["backfill"] = await svc.completar_pendientes(db, driver)
         return stats
     finally:

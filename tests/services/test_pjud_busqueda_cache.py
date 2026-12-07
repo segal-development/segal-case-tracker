@@ -11,7 +11,7 @@ from app.models.demanda_publica import DemandaPublica
 from app.models.revision_publica import CausaRevisada, TribunalDiaRevisado
 from app.models.tribunal_publico import TribunalPublico
 from app.services import pjud_busqueda_fecha as svc
-from tests.services.test_pjud_busqueda_fecha import FIX, TRIB, FakeDriver
+from tests.services.test_pjud_busqueda_fecha import FIX, TRIB, FakeDriver, almacen_en_memoria  # noqa: F401 — S27.1 PDFs go to memory
 
 D24, D25, D26 = date(2026, 11, 24), date(2026, 11, 25), date(2026, 11, 26)
 HOY_VIEJO = date(2026, 12, 10)  # 24..26 Nov are all more than 3 days old

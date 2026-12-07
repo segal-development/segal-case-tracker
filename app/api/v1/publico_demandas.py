@@ -6,13 +6,12 @@ The token is a path param named ``token`` (redacted by the activity audit) and i
 
 import hashlib
 import hmac
-from html import escape
+import logging
 from datetime import date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -23,9 +22,10 @@ from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica,
 from app.models.demanda_publica import DemandaPublica
 from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkToken
 from app.models.tribunal_publico import TribunalPublico
-from app.scrapper.pjud.publico_fecha import PUBLICO_DOCU_URL
-from app.services import app_settings
+from app.services import app_settings, storage_service
 from app.services import demanda_estructura as de
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -329,7 +329,7 @@ def exportar_demandas(
                 "nueva": d.encontrada_at is not None and d.encontrada_at >= creada,
                 "texto_demanda": d.texto_demanda,
                 **de.partes_para_excel(d.litigantes, d.partes_rut, con_rut=con_rut),
-                "url_pdf": f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pjud_doc_token else None,
+                "url_pdf": f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pdf_storage_key else None,
                 "monto": d.monto,
             }
             for d in rows
@@ -340,26 +340,24 @@ def exportar_demandas(
 _PDF_HEADERS = {**_HEADERS, "Referrer-Policy": "no-referrer"}
 
 
-@router.get("/demandas/{token}/pdf/{demanda_id}", response_class=HTMLResponse)
+@router.get("/demandas/{token}/pdf/{demanda_id}")
 def abrir_pdf(token: str, demanda_id: int, db: Session = Depends(get_db)):
-    """S24.2: tiny page that POSTs the stored PJUD token to docu.php from the user's own browser.
+    """S27.2: the demand PDF stored at search time, inline. No PJUD request is made from here.
 
-    Our server makes no PJUD request and never keeps the PDF.
+    No stored PDF (never read, unreadable, or deleted by the 90-day retention), a bad link or an
+    unknown id → 404 "Link no válido.".
     """
     _validate_token(db, token)
-    valor = db.query(DemandaPublica.pjud_doc_token).filter(DemandaPublica.id == demanda_id).scalar()
-    if not valor:
+    clave = db.query(DemandaPublica.pdf_storage_key).filter(DemandaPublica.id == demanda_id).scalar()
+    if not clave:
         raise _invalid()
-    page = (
-        '<!doctype html><html lang="es"><head><meta charset="utf-8">'
-        '<meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">'
-        "<title>Abriendo demanda…</title></head><body>"
-        f'<form id="f" method="post" action="{escape(PUBLICO_DOCU_URL)}">'
-        f'<input type="hidden" name="valorEncTxtDmda" value="{escape(valor, quote=True)}">'
-        '<noscript><button type="submit">Abrir demanda en el Poder Judicial</button></noscript></form>'
-        '<script>document.getElementById("f").submit();</script></body></html>'
-    )
-    return HTMLResponse(page, headers=_PDF_HEADERS)
+    try:
+        data = storage_service.get_storage_backend().retrieve(clave)
+    except Exception as exc:
+        logger.warning("Publico demandas: stored PDF not available (demanda %s, %s)", demanda_id, type(exc).__name__)
+        raise _invalid() from None
+    headers = {**_PDF_HEADERS, "Content-Disposition": f'inline; filename="demanda-{demanda_id}.pdf"'}
+    return Response(content=data, media_type="application/pdf", headers=headers)
 
 
 @router.get("/demandas/{token}/{demanda_id}")

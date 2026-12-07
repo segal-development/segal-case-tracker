@@ -132,7 +132,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 ## Tasks
 
-- [ ] **T27** — S27: migration (PDF storage key), inline PDF read + upload, /pdf serves the stored PDF, export link only when stored, backfill re-open + PDF, tests.
+- [x] **T27** — S27: migration (PDF storage key), inline PDF read + upload, /pdf serves the stored PDF, export link only when stored, backfill re-open + PDF, tests.
 
 - [ ] **T25** — S25: set `pausa_hasta` to next Chile midnight when the daily detail cap stops a search; tests.
 

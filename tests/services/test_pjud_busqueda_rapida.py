@@ -1,7 +1,8 @@
 """estacion-resiliencia S3: a full day in 12-14 h.
 
-S3.1 pacing defaults (no daily cap by default, 90 actions/hour), S3.2 modal-only search with the
-PDF read later by the backfill, S3.3 one search per date range with per-tribunal fallback.
+S3.1 pacing defaults (no daily cap by default, 90 actions/hour), S3.3 one search per date range with
+per-tribunal fallback. S3.2 (PDF read later by the backfill) is replaced by causas-nuevas-sin-abogado
+S27.1 for this feature: the PDF is read right after its modal (see test_pjud_busqueda_pdf_guardado).
 """
 
 from datetime import date, datetime
@@ -13,7 +14,7 @@ from app.models.busqueda_publica import BusquedaPublica
 from app.models.demanda_publica import DemandaPublica
 from app.models.tribunal_publico import TribunalPublico
 from app.services import pjud_busqueda_fecha as svc
-from tests.services.test_pjud_busqueda_fecha import HOY, TRIB, D, FakeDriver, H
+from tests.services.test_pjud_busqueda_fecha import HOY, TRIB, D, FakeDriver, H, almacen_en_memoria  # noqa: F401
 
 AHORA = datetime(2026, 11, 27, 12, 30)  # 09:30 Chile
 
@@ -76,7 +77,7 @@ async def test_cap_zero_backfill_has_budget_and_is_never_stopped_by_the_daily_ca
     assert r["completadas"] == 1 and "tope" not in r
 
 
-# --- S3.2 modal only during the search, PDF read later by the backfill ----------------------------
+# --- S3.2 → S27.1: one modal per causa, its PDF read right after it --------------------------------
 DOC_2 = "FAKE.JWT.DEMANDA-2"
 DOC_3 = "FAKE.JWT.DEMANDA-3"
 
@@ -97,17 +98,19 @@ def _dem(db, rol):
 
 
 @pytest.mark.asyncio
-async def test_search_opens_each_causa_once_and_never_reads_the_pdf(db):
+async def test_search_opens_each_causa_once_and_reads_its_pdf_inline(db):
+    """Was ``..._never_reads_the_pdf`` (S3.2): S27.1 reads the PDF with the modal's own token."""
     drv = FakeDriver()
     await _proc(db, drv, _busq(db))
-    assert drv.pdfs == []
+    assert drv.pdfs == [DOC_2, DOC_3]
     assert sorted(drv.modales_abiertos) == ["C-1001-2026", "C-1002-2026", "C-1003-2026", "C-1004-2026"]
     d = _dem(db, "C-1002-2026")
     assert d.pjud_doc_token == DOC_2
     assert {"rol": "DDO.", "nombre": "DEMANDADA FICTICIA TRES", "rut": "66666666-6"} in d.partes_rut
     assert len(d.partes_rut) == 4 and "66666666" not in str(d.litigantes)
     assert d.procedimiento == "Ejecutivo Obligación de Dar"  # from the modal
-    assert (d.texto_demanda, d.monto, d.petitorio, d.documento_codigo, d.materia) == (None, None, None, None, None)
+    assert (d.texto_demanda, d.monto, d.petitorio) == ("TEXTO por la suma de $ 2.000.000", 2000000, [])
+    assert d.pdf_storage_key == f"demandas-publicas/{d.id}.pdf"
 
 
 @pytest.mark.asyncio
@@ -124,38 +127,22 @@ async def test_materia_is_saved_when_the_modal_shows_it(db):
 
 
 @pytest.mark.asyncio
-async def test_search_spends_one_action_per_search_and_modal_only(db, monkeypatch):
+async def test_search_spends_one_action_per_search_modal_and_pdf(db, monkeypatch):
+    """Was ``..._modal_only`` (S3.2): the inline PDF read (S27.1) is counted too."""
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 1000)
     drv = FakeDriver()
     await _proc(db, drv, _busq(db), ahora=AHORA)
-    assert svc.acciones_usadas_hora(db, AHORA) == 1 + len(drv.modales_abiertos)
+    assert svc.acciones_usadas_hora(db, AHORA) == 1 + len(drv.modales_abiertos) + len(drv.pdfs)
 
 
 @pytest.mark.asyncio
-async def test_backfill_reads_the_pdf_with_the_stored_token_without_search_or_modal(db):
-    await _proc(db, FakeDriver(), _busq(db))
-    assert svc.hay_pendientes_backfill(db) is True
-    drv = FakeDriver()
-    r = await _bf(db, drv)
-    assert drv.busquedas == [] and drv.modales_abiertos == []
-    assert sorted(drv.pdfs) == [DOC_2, DOC_3]
-    assert r["pdfs"] == 2
-    d = _dem(db, "C-1002-2026")
-    assert d.texto_demanda == "TEXTO por la suma de $ 2.000.000" and d.monto == 2000000
-    assert d.petitorio == [] and d.pjud_doc_token == DOC_2
-    drv2 = FakeDriver()
-    await _bf(db, drv2)
-    assert drv2.pdfs == [] and svc.hay_pendientes_backfill(db) is False
-
-
-@pytest.mark.asyncio
-async def test_backfill_fills_the_structure_from_the_pdf_text(db, monkeypatch):
+async def test_search_fills_the_structure_from_the_pdf_text(db, monkeypatch):
+    """Was ``test_backfill_fills_...`` (S3.2): the structure now comes from the inline PDF (S27.1)."""
     from tests.services.test_pjud_busqueda_fecha import FIX
 
     texto = (FIX / "demanda_texto_completo.txt").read_text(encoding="utf-8")
-    await _proc(db, FakeDriver(), _busq(db))
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: texto)
-    await _bf(db, FakeDriver())
+    await _proc(db, FakeDriver(), _busq(db))
     d = _dem(db, "C-1002-2026")
     assert d.procedimiento == "Ejecutivo Obligación de Dar"
     assert d.materia == "Cobro de pagaré" and d.documento_codigo == "DOC-2026-0001"
@@ -163,96 +150,23 @@ async def test_backfill_fills_the_structure_from_the_pdf_text(db, monkeypatch):
     assert d.monto == 1000000 and "Recuerda que te puedes comunicar" not in d.texto_demanda
 
 
-class Expira(FakeDriver):
-    """The stored token is rejected (docu.php answers no PDF); a re-opened modal gives a fresh one."""
-
-    def __init__(self, nuevo_pdf: "bytes | None" = b"%PDF", **kw):
-        super().__init__(**kw)
-        self.nuevo_pdf = nuevo_pdf
-
-    async def abrir_detalle(self, fila):
-        html = await super().abrir_detalle(fila)
-        return html.replace("FAKE.JWT.DEMANDA-", "NUEVO.JWT.DEMANDA-")
-
-    async def descargar_demanda(self, valor):
-        self.pdfs.append(valor)
-        return self.nuevo_pdf if valor.startswith("NUEVO.") else None
-
-
-@pytest.mark.asyncio
-async def test_expired_token_reopens_the_modal_once_and_reads_with_the_fresh_token(db):
-    _catalogo(db)
-    await _proc(db, FakeDriver(), _busq(db, desde=date(2026, 11, 25), hasta=date(2026, 11, 25)))
-    drv = Expira()
-    r = await _bf(db, drv)
-    d25 = date(2026, 11, 25)
-    assert drv.busquedas == [("0", "259", d25, d25)]  # one search for the tribunal+day, reused
-    assert sorted(drv.modales_abiertos) == ["C-1002-2026", "C-1003-2026"]
-    assert sorted(drv.pdfs) == [DOC_2, DOC_3, "NUEVO.JWT.DEMANDA-2", "NUEVO.JWT.DEMANDA-3"]
-    d = _dem(db, "C-1002-2026")
-    assert d.pjud_doc_token == "NUEVO.JWT.DEMANDA-2" and d.monto == 2000000
-    assert r["pdfs"] == 2 and r["fallos"] == 0
-
-
-@pytest.mark.asyncio
-async def test_reopened_token_still_without_pdf_is_marked_read_and_never_retried(db):
-    _catalogo(db)
-    await _proc(db, FakeDriver(), _busq(db, desde=date(2026, 11, 25), hasta=date(2026, 11, 25)))
-    drv = Expira(nuevo_pdf=None)
-    await _bf(db, drv)
-    assert len(drv.pdfs) == 4 and len(drv.modales_abiertos) == 2  # one re-open per causa, no loop
-    d = _dem(db, "C-1002-2026")
-    assert d.texto_demanda == "" and d.monto is None
-    drv2 = Expira(nuevo_pdf=None)
-    await _bf(db, drv2)
-    assert drv2.pdfs == [] and drv2.modales_abiertos == [] and svc.hay_pendientes_backfill(db) is False
-
-
-@pytest.mark.asyncio
-async def test_pdf_backfill_counts_the_hourly_budget_and_resumes(db, monkeypatch):
-    await _proc(db, FakeDriver(), _busq(db))
-    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 1)
-    drv = FakeDriver()
-    r = await _bf(db, drv)
-    assert r.get("tope_hora") is True and len(drv.pdfs) == 1
-    assert svc.backfill_con_presupuesto(db, HOY, AHORA) is False  # hour spent
-    drv2 = FakeDriver()
-    await _bf(db, drv2, ahora=datetime(2026, 11, 27, 13, 0))
-    assert len(drv2.pdfs) == 1 and drv.pdfs != drv2.pdfs
-    assert svc.hay_pendientes_backfill(db) is False
-
-
-@pytest.mark.asyncio
-async def test_pjud_block_during_the_pdf_read_propagates_and_keeps_the_row_pending(db):
-    from app.scrapper.pjud.exceptions import PJUDBlockedError
-
-    await _proc(db, FakeDriver(), _busq(db))
-
-    class Bloqueado(FakeDriver):
-        async def descargar_demanda(self, valor):
-            raise PJUDBlockedError("rechazada")
-
-    with pytest.raises(PJUDBlockedError):
-        await _bf(db, Bloqueado())
-    assert _dem(db, "C-1002-2026").texto_demanda is None
-
-
 @pytest.mark.asyncio
 async def test_failed_reopen_keeps_the_row_pending_and_brakes_after_three(db):
+    """Kept from S3.2: a failing tribunal+day search leaves rows pending; 3 failures stop the run."""
     _catalogo(db)
-    await _proc(db, FakeDriver(), _busq(db, desde=date(2026, 11, 25), hasta=date(2026, 11, 25)))
-    for rol in ("C-2001-2026", "C-2002-2026"):
-        db.add(DemandaPublica(rol=rol, tribunal=TRIB, caratulado="x", fecha_ingreso=date(2026, 11, 25),
-                              litigantes=[], partes_rut=[], pjud_doc_token="OTRO.JWT.X"))
+    for i, rol in enumerate(("C-2001-2026", "C-2002-2026", "C-2003-2026", "C-2004-2026")):
+        db.add(DemandaPublica(rol=rol, tribunal=TRIB, caratulado="x", fecha_ingreso=date(2026, 11, 20 + i),
+                              litigantes=[], partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}]))
     db.commit()
-    drv = Expira(fail_search=True)
+    drv = FakeDriver(fail_search=True)
     r = await _bf(db, drv)
-    assert r["fallos"] == 3 and len(drv.busquedas) == 3  # the 4th row is left for the next run
-    assert {d.texto_demanda for d in db.query(DemandaPublica)} == {None}
+    assert r["fallos"] == 3 and len(drv.busquedas) == 3  # the 4th day is left for the next run
+    assert {d.pdf_storage_key for d in db.query(DemandaPublica)} == {None}
 
 
 @pytest.mark.asyncio
-async def test_export_and_viewer_work_with_modal_only_rows(db, client):
+async def test_export_and_viewer_work_with_rows_without_a_stored_pdf(db, client):
+    """Was ``..._modal_only_rows``: such rows (PDF unreadable at search time) have no URL PDF (S27.2)."""
     import hashlib
 
     from app.models.busqueda_publica import BusquedaPublica as BP
@@ -261,13 +175,13 @@ async def test_export_and_viewer_work_with_modal_only_rows(db, client):
     tok = "tok-secret-value-for-tests"
     db.add(PublicLinkToken(purpose="demandas_publicas", token_hash=hashlib.sha256(tok.encode()).hexdigest()))
     db.commit()
-    await _proc(db, FakeDriver(), _busq(db))
+    await _proc(db, FakeDriver(pdf=None), _busq(db))
     b = db.query(BP).one()
     r = client.get(f"/api/v1/publico/demandas/{tok}/export?busqueda_id={b.id}")
     assert r.status_code == 200
     items = {i["rol"]: i for i in r.json()["items"]}
     assert items["C-1002-2026"]["monto"] is None and items["C-1002-2026"]["texto_demanda"] is None
-    assert items["C-1002-2026"]["url_pdf"] and items["C-1002-2026"]["nombre_demandado"]
+    assert items["C-1002-2026"]["url_pdf"] is None and items["C-1002-2026"]["nombre_demandado"]
     d = _dem(db, "C-1002-2026")
     v = client.get(f"/api/v1/publico/demandas/{tok}/{d.id}")
     assert v.status_code == 200 and v.json()["petitorio"] == [] and v.json()["texto_demanda"] is None
@@ -318,13 +232,13 @@ def _unica_registrada(db, b):
 
 
 @pytest.mark.asyncio
-async def test_single_search_reviews_every_tribunal_and_saves_c_causas_modal_only(db):
+async def test_single_search_reviews_every_tribunal_and_saves_c_causas_with_their_pdf(db):
     from app.models.revision_publica import TribunalDiaRevisado
 
     b = _todos(db)
     drv = Unica()
     r = await _proc(db, drv, b)
-    assert drv.todos == [(D, H)] and drv.busquedas == [] and drv.pdfs == []
+    assert drv.todos == [(D, H)] and drv.busquedas == [] and len(drv.pdfs) == 4  # S27.1: one PDF per causa
     assert _por_tribunal(db) == sorted(
         [("C-1002-2026", TRIB), ("C-1003-2026", TRIB), ("C-1002-2026", TRIB2), ("C-1003-2026", TRIB2)]
     )

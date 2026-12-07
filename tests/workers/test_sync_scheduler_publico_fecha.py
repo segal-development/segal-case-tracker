@@ -409,17 +409,20 @@ async def test_causa_pending_backfill_triggers_a_run(db):
 
 
 @pytest.mark.asyncio
-async def test_causa_waiting_for_its_pdf_triggers_a_run(db):
-    """estacion-resiliencia S3.2: a modal-only causa (token, no text yet) is backfill work."""
+@pytest.mark.parametrize("hecho", ["demandas-publicas/1.pdf", ""], ids=["stored", "marked-unreadable"])
+async def test_causa_without_a_stored_pdf_triggers_a_run(db, hecho):
+    """S27.4 (was S3.2's "token, no text yet"): a causa with RUTs but no stored PDF is backfill work,
+    until its PDF is stored or it is marked ("") as unreadable / no longer returned."""
     from app.models.demanda_publica import DemandaPublica
 
     _catalogo(db)
     db.add(DemandaPublica(rol="C-3-2026", tribunal="A", caratulado="x", fecha_ingreso=date(2026, 11, 1),
-                          litigantes=[], partes_rut=[], pjud_doc_token="T.T.T"))
+                          litigantes=[], partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}],
+                          pjud_doc_token="T.T.T", texto_demanda="texto"))
     db.commit()
     run, _ = await _hook(db)
     run.assert_awaited_once()
-    db.query(DemandaPublica).one().texto_demanda = ""  # read: nothing left to do
+    db.query(DemandaPublica).one().pdf_storage_key = hecho
     db.commit()
     run, _ = await _hook(db)
     run.assert_not_called()
