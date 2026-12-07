@@ -6,7 +6,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Integer, String, text
+from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Integer, String, Text, text
 
 from app.core.database import Base
 
@@ -31,6 +31,9 @@ class SysgalCausa(Base):
     estado = Column(String(50), nullable=True)
     competencia = Column(String(50), nullable=True)
     eliminada = Column(Boolean, nullable=False, server_default=text("false"), default=False)
+    # Blocked in Sysgal (e.g. client morosity): activa=false there, but NOT finished (estado "bloqueada").
+    bloqueada = Column(Boolean, nullable=False, server_default=text("false"), default=False)
+    motivo_bloqueo = Column(Text, nullable=True)  # "MOROSIDAD" | "OTRO" | None, as Sysgal sends it
     responsable_desde = Column(Date, nullable=True)
     sysgal_updated_at = Column(DateTime, nullable=True)
 

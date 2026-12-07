@@ -496,3 +496,10 @@ class TestClienteRutScope:
         self._causa(db, 4, "44444444-4", estado=" Activa ")
 
         assert parte_ruts_in_scope(db) == ["11111111-1", "44444444-4"]
+
+    def test_blocked_causa_adds_its_client_rut_like_an_active_one(self, db):
+        from app.services.sysgal_sync import parte_ruts_in_scope
+
+        self._causa(db, 1, "11111111-1", estado="bloqueada")
+
+        assert parte_ruts_in_scope(db) == ["11111111-1"]

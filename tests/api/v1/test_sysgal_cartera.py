@@ -111,6 +111,23 @@ class TestReporte:
             "otros": {"total": 1, "calzadas": 0, "sin_calce": 1, "ambiguas": 0},
         }
 
+    def test_blocked_causas_count_with_the_activas(self, client, admin, db):
+        owner = _lawyer(db, "44444444-4", "Owner")
+        c1 = _case(db, owner, "C-1-2026")
+        _causa(db, 1, 9, case=c1, method="rol+tribunal", estado="bloqueada")
+        _causa(db, 2, 9, estado=" Bloqueada ")
+        _causa(db, 3, 9)
+        db.commit()
+
+        calce = client.get("/api/v1/sysgal/cartera/reporte", headers=admin).json()["calce"]
+
+        zero = {"total": 0, "calzadas": 0, "sin_calce": 0, "ambiguas": 0}
+        assert calce["por_estado"] == {
+            "activa": {"total": 3, "calzadas": 1, "sin_calce": 2, "ambiguas": 0},
+            "terminada": zero,
+            "otros": zero,
+        }
+
     def test_con_sysgal_counts_only_active_causas(self, client, admin, db):
         ana = _lawyer(db, "55555555-5", "Ana")
         c1, c2 = _case(db, ana, "C-1-2026"), _case(db, ana, "C-2-2026")

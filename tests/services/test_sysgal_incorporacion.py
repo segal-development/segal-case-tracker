@@ -62,6 +62,16 @@ def test_skips_ineligible_causas(db, court):
     assert _queue(db) == {}
 
 
+def test_enqueues_blocked_unmatched_causa_like_an_active_one(db, court):
+    c = _causa(db, 1, estado="bloqueada")
+
+    stats = encolar_incorporaciones(db)
+
+    q = _queue(db)[c.id]
+    assert (q.estado, q.court_id, q.corte, q.case_id) == ("pendiente", court.id, 90, None)
+    assert stats["encoladas"] == 1
+
+
 def test_unresolvable_tribunal_is_sin_corte(db, court):
     c = _causa(db, 1, tribunal="Juzgado Inexistente")
 

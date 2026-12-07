@@ -123,6 +123,15 @@ def test_only_active_non_eliminada_causa_counts_and_latest_wins(db, owner, court
     assert compute_contrato_estados(db, today=TODAY)[case.id] == "moroso"
 
 
+def test_blocked_causa_client_rut_counts_like_an_active_one(db, owner, court):
+    case = _case(db, owner, court)
+    _causa(db, case, "11111111-1", estado="bloqueada")
+    _ddo(db, case, "22222222-2")
+    _cache(db, "11111111-1", "MOROSO_INACTIVO")
+    _cache(db, "22222222-2", "ACTIVO", hasta=date(2027, 1, 1))
+    assert compute_contrato_estados(db, today=TODAY)[case.id] == "moroso"
+
+
 def test_recompute_writes_only_changes_sets_es_activa_and_keeps_other_fields(db, owner, court):
     cad = _case(db, owner, court, semaforo="rojo")
     ok = _case(db, owner, court, semaforo="verde")

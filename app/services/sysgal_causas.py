@@ -8,10 +8,13 @@ PRIVACY: nothing here logs a Sysgal payload; only counts reach the logs.
 """
 
 import logging
+from collections.abc import Callable, Iterable
 from datetime import datetime
-from typing import Optional
+from itertools import islice
+from typing import Optional, TypeVar
 
 from sqlalchemy import and_, func
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased
 
 from app.models.case import Case
@@ -19,7 +22,7 @@ from app.models.sysgal_causa import SysgalCausa
 from app.models.sysgal_usuario import SysgalUsuario
 from app.services.contrato_estado import recompute_safely
 from app.services.lawyer_roster import clear_case_scope_cache
-from app.services.matriz_sysgal import ACTIVA, load_sysgal_state, reclassify_cases
+from app.services.matriz_sysgal import VIVAS, load_sysgal_state, reclassify_cases
 from app.services.sysgal_client import SysgalClient
 from app.services.sysgal_matching import AMBIGUA, CALZADA, match_causa, match_causas, normalize_rol
 
@@ -27,8 +30,14 @@ logger = logging.getLogger(__name__)
 
 _CAUSA_FIELDS = (
     "rol", "tribunal", "tribunal_codigo", "rut_cliente", "abogado_sysgal_id", "abogado_nombre",
-    "etapa", "tramite", "matriz", "estado", "competencia", "responsable_desde",
+    "etapa", "tramite", "matriz", "estado", "competencia", "responsable_desde", "motivo_bloqueo",
 )
+
+#: Causas upserted per commit. A full load (~110k causas) in ONE transaction held its row locks for
+#: minutes and deadlocked with the station's writes; each batch is short and retried once (S9).
+CAUSAS_COMMIT_BATCH = 1000
+
+_STAT_KEYS = ("causas", "nuevas", "actualizadas", "calzadas", "sin_calce", "ambiguas")
 
 
 def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) -> dict:
@@ -43,21 +52,122 @@ def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) ->
     stats = {"usuarios": 0, "causas": 0, "nuevas": 0, "actualizadas": 0,
              "calzadas": 0, "sin_calce": 0, "ambiguas": 0, "reenlazadas": 0}
 
-    existing_users = {u.sysgal_id: u for u in db.query(SysgalUsuario).all()}
-    for dto in client.usuarios():
-        row = existing_users.get(dto.sysgal_id)
+    usuarios = list(client.usuarios())
+    stats["usuarios"] = _commit_with_retry(db, lambda: _upsert_usuarios(db, usuarios, now))
+
+    since: datetime | None = None if full else _cursor(db)
+    kwargs = {"actualizado_desde": since} if since else {}
+
+    completo = False
+    try:
+        causas = iter(client.iter_causas(**kwargs))
+        while batch := list(islice(causas, CAUSAS_COMMIT_BATCH)):
+            # Counted only once the batch is committed: a retried batch never counts twice.
+            batch_stats = _commit_with_retry(db, lambda batch=batch: _upsert_causas(db, batch, now))
+            for key in _STAT_KEYS:
+                stats[key] += batch_stats[key]
+        completo = True
+    finally:
+        # Batches already committed must still reach the cases (terminada flag, matriz, semáforo,
+        # contrato_estado), even when a later batch failed: the next sync's "before" state already
+        # includes them and would never see the change again.
+        if not completo:
+            db.rollback()
+            _cursor_tras_fallo(db, since)
+        clear_case_scope_cache()  # belt and braces: ownership may now come from these links
+        stats["reenlazadas"] = _rematch_safely(db)
+        clear_case_scope_cache()
+        _reclassify_changed(db, inputs_before, terminadas_before)
+        # New/changed/relinked causas change which RUT is each case's client: refresh contrato_estado.
+        recompute_safely(db)
+    # The incremental cursor only moves after a complete run: a partial run (rows committed in id
+    # order, not date order) must not make the next incremental skip the causas it never reached.
+    _guardar_cursor(db)
+    logger.info("Sysgal causas sync done: %s", stats)
+    return stats
+
+
+KEY_CURSOR = "sysgal_causas_cursor"
+
+
+def _cursor(db: Session) -> datetime | None:
+    """Incremental cursor: saved after the last complete run; before any, the newest row we hold."""
+    from app.services import app_settings
+
+    epoch = app_settings.get_int(db, KEY_CURSOR, 0)
+    if epoch == CURSOR_TODO:  # the last run broke off: fetch everything again
+        return None
+    if epoch > 0:
+        return datetime.utcfromtimestamp(epoch)
+    return db.query(func.max(SysgalCausa.sysgal_updated_at)).scalar()
+
+
+CURSOR_TODO = -1
+
+
+def _cursor_tras_fallo(db: Session, since: datetime | None) -> None:
+    """Keep the cursor where this run started (full run → everything), never past unreached causas."""
+    from app.services import app_settings
+
+    try:
+        valor = CURSOR_TODO if since is None else int((since - datetime(1970, 1, 1)).total_seconds())
+        app_settings.set_int(db, KEY_CURSOR, valor)
+        db.commit()
+    except Exception:  # never mask the original failure
+        db.rollback()
+        logger.exception("Sysgal causas: could not keep the cursor after a partial run")
+
+
+def _guardar_cursor(db: Session) -> None:
+    from app.services import app_settings
+
+    newest = db.query(func.max(SysgalCausa.sysgal_updated_at)).scalar()
+    if newest is None:
+        return
+    app_settings.set_int(db, KEY_CURSOR, int((newest - datetime(1970, 1, 1)).total_seconds()))
+    db.commit()
+
+
+_T = TypeVar("_T")
+
+
+def _commit_with_retry(db: Session, apply: Callable[[], _T]) -> _T:
+    """Run ``apply`` (session writes) and commit; on a deadlock/operational error roll back and redo it ONCE.
+
+    The rollback discards the failed transaction's writes, so ``apply`` is re-run before the second
+    commit (it must re-read its rows). A second failure propagates. Returns ``apply``'s result.
+    """
+    try:
+        result = apply()
+        db.commit()
+        return result
+    except OperationalError:
+        db.rollback()
+        logger.warning("Sysgal causas sync: commit failed (deadlock?); rolled back, retrying once")
+    result = apply()
+    db.commit()
+    return result
+
+
+def _upsert_usuarios(db: Session, usuarios: list, now: datetime) -> int:
+    """Upsert the Sysgal usuarios (flush only). The human ``lawyer_id`` mapping is never touched."""
+    existing = {u.sysgal_id: u for u in db.query(SysgalUsuario).all()}
+    for dto in usuarios:
+        row = existing.get(dto.sysgal_id)
         if row is None:
             row = SysgalUsuario(sysgal_id=dto.sysgal_id)
             db.add(row)
-            existing_users[dto.sysgal_id] = row
+            existing[dto.sysgal_id] = row
         row.nombre, row.perfil, row.estado, row.correo = dto.nombre, dto.perfil, dto.estado, dto.correo
         row.synced_at = now
-        stats["usuarios"] += 1
+    db.flush()
+    return len(usuarios)
 
-    since: Optional[datetime] = None if full else db.query(func.max(SysgalCausa.sysgal_updated_at)).scalar()
-    kwargs = {"actualizado_desde": since} if since else {}
 
-    for dto in client.iter_causas(**kwargs):
+def _upsert_causas(db: Session, dtos: Iterable, now: datetime) -> dict:
+    """Upsert and (re)match one batch of causas (flush only); returns the batch's counts."""
+    stats = dict.fromkeys(_STAT_KEYS, 0)
+    for dto in dtos:
         row = db.query(SysgalCausa).filter_by(sysgal_id=dto.sysgal_id).one_or_none()
         if row is None:
             row = SysgalCausa(sysgal_id=dto.sysgal_id)
@@ -68,6 +178,7 @@ def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) ->
         for field in _CAUSA_FIELDS:
             setattr(row, field, getattr(dto, field))
         row.eliminada = bool(dto.eliminada)
+        row.bloqueada = bool(dto.bloqueada)
         row.sysgal_updated_at = dto.updated_at
         row.rol_norm = normalize_rol(dto.rol)
         row.synced_at = now
@@ -84,15 +195,6 @@ def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) ->
         else:
             stats["sin_calce"] += 1
         db.flush()
-
-    db.commit()
-    clear_case_scope_cache()  # belt and braces: ownership may now come from these links
-    stats["reenlazadas"] = _rematch_safely(db)
-    clear_case_scope_cache()
-    logger.info("Sysgal causas sync done: %s", stats)
-    _reclassify_changed(db, inputs_before, terminadas_before)
-    # New/changed/relinked causas change which RUT is each case's client: refresh contrato_estado (writes diffs only).
-    recompute_safely(db)
     return stats
 
 
@@ -123,7 +225,7 @@ def rematch_unlinked(db: Session, dry_run: bool = False) -> dict:
         .filter(
             SysgalCausa.case_id.is_(None),
             SysgalCausa.eliminada.is_(False),
-            func.lower(func.trim(SysgalCausa.estado)) == ACTIVA,
+            func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS),
         )
         .order_by(SysgalCausa.id)
         .all()
@@ -169,7 +271,7 @@ def _reclassify_changed(db: Session, inputs_before: dict, terminadas_before: Opt
 def sysgal_owner_by_case(db: Session) -> dict[int, int]:
     """``{case_id: lawyer_id}`` for matched, active, non-eliminada causas whose responsible is mapped.
 
-    Only causas with ``estado = 'activa'`` count: a terminated Sysgal causa never decides an owner.
+    Only live causas (``estado`` activa or bloqueada) count: a terminated Sysgal causa never decides an owner.
     The lawyer also applies to the SIBLING cuadernos of a matched case (our cases with the same
     ``rol`` and ``court_id``), unless a sibling has its own matched causa, which keeps its own owner.
     If several causas point at one case, the most recently updated wins (ties: highest
@@ -184,7 +286,7 @@ def sysgal_owner_by_case(db: Session) -> dict[int, int]:
         .filter(
             SysgalCausa.case_id.isnot(None),
             SysgalCausa.eliminada.is_(False),
-            func.lower(func.trim(SysgalCausa.estado)) == ACTIVA,
+            func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS),
             SysgalUsuario.lawyer_id.isnot(None),
         )
         .order_by(func.coalesce(SysgalCausa.sysgal_updated_at, datetime.min), SysgalCausa.sysgal_id)

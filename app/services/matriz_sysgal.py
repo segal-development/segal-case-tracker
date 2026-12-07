@@ -18,6 +18,10 @@ from app.models.sysgal_causa import SysgalCausa
 logger = logging.getLogger(__name__)
 
 ACTIVA = "activa"  # SysgalCausa.estado of a live causa (compared lowercase/trimmed)
+# SysgalCausa.estado of a causa blocked in Sysgal (e.g. client morosity): not finished, so it still
+# decides the case like an active one and never marks it ``terminada_en_sysgal`` (S9).
+BLOQUEADA = "bloqueada"
+VIVAS = (ACTIVA, BLOQUEADA)
 MATRICES = ("M1 Baja", "M1 Alta", "M2", "M3")
 
 _CHUNK = 5000
@@ -34,7 +38,8 @@ class SysgalInput(NamedTuple):
 def load_sysgal_state(db: Session) -> tuple[dict[int, SysgalInput], set[int]]:
     """``(inputs, terminadas)`` from ONE query over the Sysgal causas linked to a case.
 
-    ``inputs`` is ``{case_id: SysgalInput}`` for cases decided by an active, non-eliminada causa.
+    ``inputs`` is ``{case_id: SysgalInput}`` for cases decided by a live (activa or bloqueada),
+    non-eliminada causa.
     A case's OWN active link wins. A case without one inherits the inputs of the active causa
     linked to another case with the same ``rol`` + ``court_id`` (its Principal sibling), for
     matriz classification only (``sysgal_causas.case_id`` is never touched).
@@ -44,7 +49,7 @@ def load_sysgal_state(db: Session) -> tuple[dict[int, SysgalInput], set[int]]:
     Sysgal knows them and considers them ended (``cases.terminada_en_sysgal``).
     """
     matched, sibling = aliased(Case), aliased(Case)
-    active = and_(SysgalCausa.eliminada.is_(False), func.lower(func.trim(SysgalCausa.estado)) == ACTIVA)
+    active = and_(SysgalCausa.eliminada.is_(False), func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS))
     rows = (
         db.query(SysgalCausa.case_id, sibling.id, SysgalCausa.matriz, SysgalCausa.etapa, SysgalCausa.tramite, active)
         .join(matched, matched.id == SysgalCausa.case_id)

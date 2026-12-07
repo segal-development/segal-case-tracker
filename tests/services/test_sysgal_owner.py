@@ -117,6 +117,11 @@ class TestPrimaryOwner:
         link(db, c, 10, estado="  Activa ")
         assert c.id in sysgal_primary_owner_by_case(db)
 
+    def test_blocked_causa_keeps_its_sysgal_owner_like_an_active_one(self, db, world):
+        c = make_case(db, world, "C-30-2026")
+        link(db, c, 10, estado="bloqueada")
+        assert sysgal_primary_owner_by_case(db)[c.id].lawyer_id == world["eduardo"].id
+
     def test_unlinked_row_is_ignored(self, db, world):
         link(db, None, 10)
         assert sysgal_primary_owner_by_case(db) == {}

@@ -23,13 +23,13 @@ from app.models.case import Case, compute_es_activa
 from app.models.case_litigante import CaseLitigante
 from app.models.cliente_sysgal_estado import ClienteSysgalEstado
 from app.models.sysgal_causa import SysgalCausa
+from app.services.matriz_sysgal import VIVAS
 from app.services.sysgal_cobertura import COBERTURAS, derive_cobertura
 from app.utils.rut import clean_rut
 
 logger = logging.getLogger(__name__)
 
 _COBERTURA_PRIORITY = {c: i for i, c in enumerate(COBERTURAS)}
-_ACTIVA = "activa"
 _CHUNK = 5000
 
 
@@ -96,13 +96,13 @@ def _cache_rows(db: Session, ruts: set[str]) -> dict[str, ClienteSysgalEstado]:
 
 
 def _sysgal_ruts_by_case(db: Session, case_ids: Optional[list[int]]) -> dict[int, list[str]]:
-    """Canonical ``rut_cliente`` of each case's own active, non-eliminada Sysgal causas, latest first."""
+    """Canonical ``rut_cliente`` of each case's own live (activa or bloqueada), non-eliminada Sysgal causas, latest first."""
     query = (
         db.query(SysgalCausa.case_id, SysgalCausa.rut_cliente)
         .filter(
             SysgalCausa.case_id.isnot(None),
             SysgalCausa.eliminada.is_(False),
-            func.lower(func.trim(SysgalCausa.estado)) == _ACTIVA,
+            func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS),
             SysgalCausa.rut_cliente.isnot(None),
         )
         .order_by(func.coalesce(SysgalCausa.sysgal_updated_at, datetime.min), SysgalCausa.id)

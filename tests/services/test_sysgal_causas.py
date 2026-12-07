@@ -10,7 +10,9 @@ from app.models.lawyer import Lawyer
 from app.models.sysgal_causa import SysgalCausa
 from app.models.sysgal_usuario import SysgalUsuario
 from app.services.sysgal_causas import sync_sysgal_causas, sysgal_owner_by_case
-from app.services.sysgal_client import SysgalCausaDTO, SysgalUsuarioDTO
+from app.services.sysgal_client import SysgalCausaDTO, SysgalError, SysgalUsuarioDTO
+
+import app.services.sysgal_causas as mod
 
 
 class FakeClient:
@@ -173,6 +175,12 @@ class TestOwnerByCase:
                            estado="activa", case_id=case.id, sysgal_updated_at=datetime(2026, 11, 2), synced_at=datetime.utcnow()))
         db.commit()
         assert sysgal_owner_by_case(db) == {case.id: other.id}
+
+    def test_blocked_causa_gives_owner_like_an_active_one(self, db, lawyer, court):
+        case = self._setup(db, lawyer, court)
+        db.query(SysgalCausa).update({"estado": "bloqueada"})
+        db.commit()
+        assert sysgal_owner_by_case(db) == {case.id: lawyer.id}
 
     def test_terminated_causa_gives_no_owner(self, db, lawyer, court):
         self._setup(db, lawyer, court)
@@ -379,6 +387,18 @@ class TestRematchUnlinked:
         assert row.case_id is None
         assert stats["reenlazadas"] == 0
 
+    def test_blocked_unlinked_row_is_linked_like_an_active_one(self, db, lawyer, court):
+        from app.services.sysgal_causas import rematch_unlinked
+
+        case = _case(db, lawyer, court)
+        row = self._seed_unlinked(db, estado="bloqueada")
+
+        report = rematch_unlinked(db)
+
+        db.refresh(row)
+        assert (row.case_id, row.match_method) == (case.id, "rol+tribunal")
+        assert (report["candidatas"], report["reenlazadas"]) == (1, 1)
+
     def test_ambiguous_rows_stay_unlinked(self, db, lawyer, court):
         _case(db, lawyer, court, procedure="A")
         _case(db, lawyer, court, procedure="B")
@@ -507,3 +527,177 @@ class TestContratoRecompute:
 
         db.refresh(case)
         assert (case.contrato_estado, case.es_activa) == ("caducado", False)
+
+
+class TestBloqueada:
+    """S9: a blocked causa (``activa=false``) is stored as such and never marks the case terminada."""
+
+    def test_sync_stores_bloqueada_and_motivo(self, db, lawyer, court):
+        _case(db, lawyer, court)
+        db.commit()
+
+        sync_sysgal_causas(db, FakeClient(causas=[
+            _causa(10, estado="bloqueada", bloqueada=True, motivo_bloqueo="MOROSIDAD"),
+            _causa(11, rol="C-9-2026", estado="activa"),
+        ]))
+
+        rows = {r.sysgal_id: r for r in db.query(SysgalCausa).all()}
+        assert (rows[10].estado, rows[10].bloqueada, rows[10].motivo_bloqueo) == ("bloqueada", True, "MOROSIDAD")
+        assert (rows[11].estado, rows[11].bloqueada, rows[11].motivo_bloqueo) == ("activa", False, None)
+
+    def test_blocked_causa_does_not_mark_the_case_terminada(self, db, lawyer, court):
+        case = _case(db, lawyer, court)
+        db.commit()
+
+        sync_sysgal_causas(db, FakeClient(causas=[
+            _causa(10, estado="bloqueada", bloqueada=True, motivo_bloqueo="MOROSIDAD"),
+        ]))
+
+        db.expire_all()
+        assert case.terminada_en_sysgal is False and case.es_activa is True
+
+    def test_case_terminada_only_because_of_the_block_is_corrected_on_the_next_sync(self, db, lawyer, court):
+        case = _case(db, lawyer, court)
+        db.commit()
+        # Before S9 the client mapped the blocked causa (activa=false) to "terminada".
+        sync_sysgal_causas(db, FakeClient(causas=[_causa(10, estado="terminada")]))
+        db.expire_all()
+        assert case.terminada_en_sysgal is True and case.es_activa is False
+
+        sync_sysgal_causas(db, FakeClient(causas=[
+            _causa(10, estado="bloqueada", bloqueada=True, motivo_bloqueo="MOROSIDAD",
+                   updated=datetime(2026, 12, 7)),
+        ]))
+
+        db.expire_all()
+        assert case.terminada_en_sysgal is False and case.es_activa is True
+
+    def test_unblocking_keeps_the_case_live(self, db, lawyer, court):
+        case = _case(db, lawyer, court)
+        db.commit()
+        sync_sysgal_causas(db, FakeClient(causas=[_causa(10, estado="bloqueada", bloqueada=True)]))
+
+        sync_sysgal_causas(db, FakeClient(causas=[_causa(10, estado="activa", updated=datetime(2026, 12, 8))]))
+
+        db.expire_all()
+        row = db.query(SysgalCausa).filter_by(sysgal_id=10).one()
+        assert (row.bloqueada, row.motivo_bloqueo) == (False, None)
+        assert case.terminada_en_sysgal is False
+
+
+def _commit_spy(db, monkeypatch, fail_when=lambda calls, count: False):
+    """Wrap ``db.commit``: record the causa rows visible at each call; raise a deadlock when ``fail_when``."""
+    from sqlalchemy.exc import OperationalError
+
+    real_commit, real_rollback = db.commit, db.rollback
+    spy = {"counts": [], "failed": 0, "rollbacks": 0}
+
+    def commit():
+        count = db.query(SysgalCausa).count()
+        spy["counts"].append(count)
+        if fail_when(spy, count):
+            spy["failed"] += 1
+            raise OperationalError("COMMIT", {}, Exception("deadlock detected"))
+        real_commit()
+
+    def rollback():
+        spy["rollbacks"] += 1
+        real_rollback()
+
+    monkeypatch.setattr(db, "commit", commit)
+    monkeypatch.setattr(db, "rollback", rollback)
+    return spy
+
+
+class TestFullLoadRobustness:
+    """S9: the full load must survive a deadlock with the station's writes."""
+
+    def test_deadlock_on_commit_is_rolled_back_and_retried_once(self, db, lawyer, court, monkeypatch):
+        _case(db, lawyer, court)
+        db.commit()
+        spy = _commit_spy(db, monkeypatch, fail_when=lambda s, count: count == 3 and s["failed"] == 0)
+
+        stats = sync_sysgal_causas(db, FakeClient(causas=[_causa(i) for i in (10, 11, 12)]), full=True)
+
+        assert spy["failed"] == 1 and spy["rollbacks"] >= 1
+        assert db.query(SysgalCausa).count() == 3
+        assert (stats["causas"], stats["nuevas"], stats["actualizadas"]) == (3, 3, 0)
+
+    def test_a_second_deadlock_is_raised(self, db, lawyer, court, monkeypatch):
+        from sqlalchemy.exc import OperationalError
+
+        db.commit()
+        _commit_spy(db, monkeypatch, fail_when=lambda s, count: count == 2)
+
+        with pytest.raises(OperationalError):
+            sync_sysgal_causas(db, FakeClient(causas=[_causa(10), _causa(11, rol="C-9-2026")]), full=True)
+
+    def test_full_load_commits_in_batches(self, db, lawyer, court, monkeypatch):
+        import app.services.sysgal_causas as mod
+
+        monkeypatch.setattr(mod, "CAUSAS_COMMIT_BATCH", 2)
+        spy = _commit_spy(db, monkeypatch)
+
+        stats = sync_sysgal_causas(db, FakeClient(causas=[_causa(i, rol=f"C-{i}-2026") for i in range(10, 15)]),
+                                   full=True)
+
+        assert {2, 4, 5} <= set(spy["counts"])
+        assert stats["causas"] == 5 and db.query(SysgalCausa).count() == 5
+
+    def test_deadlock_in_a_later_batch_keeps_earlier_batches_and_counts_once(self, db, lawyer, court, monkeypatch):
+        import app.services.sysgal_causas as mod
+
+        monkeypatch.setattr(mod, "CAUSAS_COMMIT_BATCH", 2)
+        spy = _commit_spy(db, monkeypatch, fail_when=lambda s, count: count == 4 and s["failed"] == 0)
+
+        stats = sync_sysgal_causas(db, FakeClient(causas=[_causa(i, rol=f"C-{i}-2026") for i in range(10, 15)]),
+                                   full=True)
+
+        assert spy["failed"] == 1
+        assert db.query(SysgalCausa).count() == 5
+        assert (stats["causas"], stats["nuevas"], stats["sin_calce"]) == (5, 5, 5)
+
+
+class CursorClient:
+    """Honours actualizado_desde (>=) like Sysgal; can fail after N items (HTTP error mid pagination)."""
+
+    def __init__(self, causas, fail_after=None):
+        self._causas, self.fail_after = list(causas), fail_after
+
+    def usuarios(self):
+        return []
+
+    def iter_causas(self, **kw):
+        since = kw.get("actualizado_desde")
+        for i, c in enumerate(c for c in self._causas if since is None or c.updated_at >= since):
+            if self.fail_after is not None and i == self.fail_after:
+                raise SysgalError("Sysgal unavailable after retry (HTTP 502)")
+            yield c
+
+
+class TestPartialFailure:  # S9 full load in batches — verifier B1, B2
+    def test_next_incremental_sync_does_not_skip_causas(self, db, lawyer, court, monkeypatch):
+        monkeypatch.setattr(mod, "CAUSAS_COMMIT_BATCH", 2)
+        causas = [_causa(10, rol="C-10-2026", updated=datetime(2026, 12, 6)),
+                  _causa(11, rol="C-11-2026", updated=datetime(2026, 1, 1)),
+                  _causa(12, rol="C-12-2026", updated=datetime(2026, 1, 1)),
+                  _causa(13, rol="C-13-2026", updated=datetime(2026, 1, 1))]
+        with pytest.raises(SysgalError):
+            sync_sysgal_causas(db, CursorClient(causas, fail_after=2), full=True)
+        db.rollback()
+        sync_sysgal_causas(db, CursorClient(causas))
+        assert sorted(r.sysgal_id for r in db.query(SysgalCausa).all()) == [10, 11, 12, 13]
+
+    def test_committed_terminada_flip_is_not_lost(self, db, lawyer, court, monkeypatch):
+        monkeypatch.setattr(mod, "CAUSAS_COMMIT_BATCH", 1)
+        case = _case(db, lawyer, court)
+        db.commit()
+        sync_sysgal_causas(db, CursorClient([_causa(10, estado="activa")]))
+        changed = [_causa(10, estado="terminada", updated=datetime(2026, 12, 6)),
+                   _causa(11, rol="C-11-2026", updated=datetime(2026, 12, 6))]
+        with pytest.raises(SysgalError):
+            sync_sysgal_causas(db, CursorClient(changed, fail_after=1))
+        db.rollback()
+        sync_sysgal_causas(db, CursorClient(changed))
+        db.expire_all()
+        assert case.terminada_en_sysgal is True
