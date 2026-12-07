@@ -8,7 +8,7 @@ from app.config import settings
 from app.models.busqueda_publica import BusquedaPublica
 from app.models.demanda_publica import DemandaPublica
 from app.services import pjud_busqueda_fecha as svc
-from tests.services.test_pjud_busqueda_fecha import D, FakeDriver, H, HOY
+from tests.services.test_pjud_busqueda_fecha import D, FakeDriver, H, HOY, almacen_en_memoria  # noqa: F401 — S27.1 PDFs go to memory
 
 AHORA = datetime(2026, 11, 27, 12, 0)
 

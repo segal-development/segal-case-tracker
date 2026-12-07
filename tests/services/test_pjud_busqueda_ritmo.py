@@ -8,7 +8,7 @@ from app.config import settings
 from app.models.busqueda_fecha_run import BusquedaFechaRun
 from app.models.busqueda_publica import BusquedaPublica
 from app.services import pjud_busqueda_fecha as svc
-from tests.services.test_pjud_busqueda_fecha import D, H, HOY, FakeDriver
+from tests.services.test_pjud_busqueda_fecha import D, H, HOY, FakeDriver, almacen_en_memoria  # noqa: F401 — S27.1 PDFs go to memory
 
 # 12:30 UTC on 27/11/2026 = 09:30 in Chile (UTC-3, summer time)
 AHORA = datetime(2026, 11, 27, 12, 30)

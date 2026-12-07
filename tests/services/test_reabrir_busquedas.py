@@ -19,6 +19,10 @@ def _sin_pausas(monkeypatch):
     monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 0)
     monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
+    from app.services import storage_service
+    from tests.services.test_pjud_busqueda_fecha import FakeAlmacen
+
+    monkeypatch.setattr(storage_service, "get_storage_backend", lambda *a, **k: FakeAlmacen())  # S27.1: never disk
 
 
 def _b(db, estado="lista", **kw):

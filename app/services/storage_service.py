@@ -56,6 +56,11 @@ def generated_document_key(case_id: int, document_type: str, data: bytes) -> str
     return f"cases/{case_id}/generated/{document_type}_{hash12}.docx"
 
 
+def demanda_publica_pdf_key(demanda_id: int) -> str:
+    """Storage key of the demand PDF of a public causa (S27; bucket lifecycle deletes it after 90 days)."""
+    return f"demandas-publicas/{int(demanda_id)}.pdf"
+
+
 # ---------------------------------------------------------------------------
 # LocalStorageBackend
 # ---------------------------------------------------------------------------

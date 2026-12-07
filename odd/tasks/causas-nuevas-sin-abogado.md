@@ -123,7 +123,16 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 - **S25 — Daily cap shows as a pause** (L23). When a search stops because the daily cap of modal/PDF reads (`PUBLICO_FECHA_MAX_DETALLES`) is spent, it stays `en_curso` and `pausa_hasta` is set to the next 00:00 Chile time (stored naive UTC, like the hourly pause). The page then reads "En pausa hasta mañana 00:00" (S23) instead of "En curso". Not a failure; tribunal not marked failed; it resumes on its own after midnight.
 
+- **S27 — Store the demand PDF so the Excel link always opens** (L25). Measured 07/12: the PJUD token behind a demand PDF expires 1 hour after it is issued, so S24.2's link to PJUD always arrives expired. This rule replaces S24.2, and the old "never store the PDF" rule no longer applies to demand PDFs.
+  - **S27.1 Read inline, store privately.** During a search, each causa sin abogado is opened (the modal) and its demand PDF is read right away, inside the token's hour. This replaces S3.2 of estacion-resiliencia for this feature. The PDF is uploaded through the existing storage service (GCS bucket in prod) under `demandas-publicas/<demanda_id>.pdf`, and the row keeps its storage key. Text, structure and monto are parsed as before.
+  - **S27.2 Link.** `URL PDF` = `<public base>/api/v1/publico/demandas/{link_token}/pdf/{demanda_id}`. That endpoint (no login, same secret-link check, noindex/no-store) returns the stored PDF (`application/pdf`, inline) when it exists. Otherwise, and for a bad link, it returns 404 "Link no válido.". No PJUD request is made from our server. The export fills `URL PDF` only when the PDF is stored.
+  - **S27.3 Retention.** PDFs under `demandas-publicas/` are deleted automatically after 90 days (bucket lifecycle rule). After that the link gives 404 and the rest of the row stays.
+  - **S27.4 Complete saved causas.** The station's backfill completes causas that lack RUT/parties or a stored PDF. It re-opens the modal (search of tribunal + day, reused for the run, then the modal) and reads the PDF immediately with the fresh token, inside the hourly budget, only when no search has work. A causa that PJUD no longer returns, or whose PDF is not readable, is marked and never retried.
+  - **S27.5** Time for a full day (230 tribunals): about 18–20 h at 90 actions/hour, accepted by Marcelo (L25).
+
 ## Tasks
+
+- [x] **T27** — S27: migration (PDF storage key), inline PDF read + upload, /pdf serves the stored PDF, export link only when stored, backfill re-open + PDF, tests.
 
 - [ ] **T25** — S25: set `pausa_hasta` to next Chile midnight when the daily detail cap stops a search; tests.
 

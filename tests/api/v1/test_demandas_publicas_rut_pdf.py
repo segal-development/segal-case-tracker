@@ -1,4 +1,4 @@
-"""S24: export columns + RUT switch, no RUT on screen endpoints, /pdf/{id} auto-POST page."""
+"""S24 export columns + RUT switch, no RUT on screen endpoints; S27.2 /pdf/{id} serves the stored PDF."""
 import hashlib
 from datetime import date, datetime
 
@@ -8,14 +8,15 @@ from app.config import settings
 from app.models.busqueda_publica import BusquedaPublica, BusquedaPublicaDemanda
 from app.models.demanda_publica import DemandaPublica
 from app.models.public_link_token import PublicLinkToken
-from app.scrapper.pjud.publico_fecha import PUBLICO_DOCU_URL
 from app.services import app_settings
+from tests.services.test_pjud_busqueda_fecha import almacen, almacen_en_memoria  # noqa: F401
 
 BASE = "/api/v1/publico/demandas/"
 TOKEN = "tok-secret-value-for-tests"
 INVALID = {"detail": "Link no válido."}
 RUT_DDO, RUT_DTE = "66666666-6", "33333333-3"
 PJUD_TOKEN = "FAKE.JWT.DEMANDA-2"
+PDF = b"%PDF-1.4 demanda guardada"
 LIT = [
     {"participante": "DTE.", "persona": "JURIDICA", "nombre": "BANCO EJEMPLO S.A."},
     {"participante": "DDO.", "persona": "NATURAL", "nombre": "FICTICIO UNO"},
@@ -35,12 +36,26 @@ def _link(db):
     db.commit()
 
 
-def _dem(db, rol="C-1-2026", token=PJUD_TOKEN, monto=1500000, ruts=RUTS):
+def _dem(
+    db,
+    rol: str = "C-1-2026",
+    token: str | None = PJUD_TOKEN,
+    monto: int | None = 1500000,
+    ruts: list | None = RUTS,
+    pdf: bool | str | None = True,
+):
+    """``pdf=True`` stores PDF bytes in the in-memory storage and keeps the key; ``""``/None as given."""
     d = DemandaPublica(
         rol=rol, tribunal="1º Juzgado", caratulado="A / B", fecha_ingreso=date(2026, 11, 1), litigantes=LIT,
         partes_rut=ruts, pjud_doc_token=token, monto=monto, texto_demanda="texto",
     )
     db.add(d)
+    db.flush()
+    if pdf is True:
+        d.pdf_storage_key = f"demandas-publicas/{d.id}.pdf"
+        almacen().upload(PDF, d.pdf_storage_key, "application/pdf")
+    else:
+        d.pdf_storage_key = pdf
     db.commit()
     return d
 
@@ -99,10 +114,12 @@ def test_ruts_empty_unless_switch_is_exactly_1(client, db, valor):
     assert item["nombre_demandado"] == "FICTICIO UNO / FICTICIO DOS"  # columns exist, names stay
 
 
-def test_no_token_means_empty_url_and_no_monto_is_null(client, db):
-    d = _dem(db, token=None, monto=None, ruts=None)
+@pytest.mark.parametrize("pdf", [None, ""], ids=["not-stored-yet", "marked-unreadable"])
+def test_no_stored_pdf_means_empty_url_even_with_a_pjud_token(client, db, pdf):
+    """S27.2: the export fills URL PDF only when the PDF is stored (the PJUD token expires in 1 h)."""
+    d = _dem(db, monto=None, ruts=None, pdf=pdf)
     item = _item(client, _con_busqueda(db, d))
-    assert item["url_pdf"] in (None, "") and item["monto"] is None
+    assert item["url_pdf"] is None and item["monto"] is None
 
 
 def test_export_never_contains_the_pjud_token(client, db):
@@ -127,29 +144,25 @@ def test_screen_endpoints_never_return_ruts_nor_the_pjud_token(client, db):
             assert secreto not in r.text, (u, secreto)
 
 
-# --- /pdf/{id} ------------------------------------------------------------------------------------
-def test_pdf_page_auto_posts_to_docu_php_with_the_stored_token(client, db):
+# --- /pdf/{id} (S27.2) ------------------------------------------------------------------------------
+def test_pdf_returns_the_stored_pdf_inline_without_pjud(client, db):
     d = _dem(db)
     r = client.get(f"{BASE}{TOKEN}/pdf/{d.id}")
-    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert r.status_code == 200 and r.content == PDF
+    assert r.headers["content-type"] == "application/pdf"
+    assert r.headers["content-disposition"].startswith("inline")
     assert r.headers["x-robots-tag"] == "noindex, nofollow" and r.headers["cache-control"] == "no-store"
-    assert 'method="post"' in r.text.lower()
-    assert f'action="{PUBLICO_DOCU_URL}"' in r.text
-    assert f'name="valorEncTxtDmda" value="{PJUD_TOKEN}"' in r.text
-    assert ".submit()" in r.text
-    assert TOKEN not in r.text  # the secret link is not echoed
+    assert b"valorEncTxtDmda" not in r.content and b"docu.php" not in r.content  # no PJUD auto-POST form
 
 
-def test_pdf_page_escapes_the_token(client, db):
-    d = _dem(db, token='a"><script>x</script>')
-    r = client.get(f"{BASE}{TOKEN}/pdf/{d.id}")
-    assert "<script>x</script>" not in r.text and "&quot;" in r.text
-
-
-def test_pdf_404_for_bad_link_unknown_demanda_or_missing_token(client, db):
+def test_pdf_404_for_bad_link_unknown_demanda_or_no_stored_pdf(client, db):
     d = _dem(db)
-    sin = _dem(db, rol="C-2-2026", token=None)
-    for url in (f"{BASE}nope/pdf/{d.id}", f"{BASE}{TOKEN}/pdf/9999", f"{BASE}{TOKEN}/pdf/{sin.id}"):
+    sin = _dem(db, rol="C-2-2026", pdf=None)  # has a PJUD token, no stored PDF
+    marcada = _dem(db, rol="C-3-2026", pdf="")
+    perdida = _dem(db, rol="C-4-2026", pdf="demandas-publicas/borrado-por-retencion.pdf")  # S27.3
+    urls = (f"{BASE}nope/pdf/{d.id}", f"{BASE}{TOKEN}/pdf/9999", f"{BASE}{TOKEN}/pdf/{sin.id}",
+            f"{BASE}{TOKEN}/pdf/{marcada.id}", f"{BASE}{TOKEN}/pdf/{perdida.id}")
+    for url in urls:
         r = client.get(url)
         assert r.status_code == 404 and r.json() == INVALID, url
         assert r.headers["x-robots-tag"] == "noindex, nofollow" and r.headers["cache-control"] == "no-store"
@@ -161,6 +174,23 @@ def test_pdf_revoked_link_404(client, db):
     link.revoked_at = datetime.utcnow()
     db.commit()
     assert client.get(f"{BASE}{TOKEN}/pdf/{d.id}").json() == INVALID
+
+
+def test_pdf_never_serves_a_key_other_than_its_own_demand_pdf(client, db):
+    # Verifier A3: a tampered key must not reach other objects of the bucket.
+    otro = b"%PDF-1.4 resolucion de otra causa"
+    almacen().upload(otro, "cases/1/resolution_x.pdf", "application/pdf")
+    d = _dem(db, pdf="cases/1/resolution_x.pdf")
+    r = client.get(f"{BASE}{TOKEN}/pdf/{d.id}")
+    assert r.status_code == 404 and r.json() == INVALID and otro not in r.content
+
+
+def test_pdf_referrer_policy_and_no_validators(client, db):
+    d = _dem(db)
+    r = client.get(f"{BASE}{TOKEN}/pdf/{d.id}")
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["content-disposition"] == f'inline; filename="demanda-{d.id}.pdf"'
+    assert not {"etag", "last-modified", "set-cookie"} & set(r.headers)
 
 
 def test_existing_detail_route_still_works(client, db):
