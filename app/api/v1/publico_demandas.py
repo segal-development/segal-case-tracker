@@ -349,7 +349,8 @@ def abrir_pdf(token: str, demanda_id: int, db: Session = Depends(get_db)):
     """
     _validate_token(db, token)
     clave = db.query(DemandaPublica.pdf_storage_key).filter(DemandaPublica.id == demanda_id).scalar()
-    if not clave:
+    # Only this demand's own PDF: a tampered key must never reach other objects of the bucket.
+    if not clave or clave != storage_service.demanda_publica_pdf_key(demanda_id):
         raise _invalid()
     try:
         data = storage_service.get_storage_backend().retrieve(clave)

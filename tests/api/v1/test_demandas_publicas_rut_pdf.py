@@ -36,7 +36,14 @@ def _link(db):
     db.commit()
 
 
-def _dem(db, rol="C-1-2026", token=PJUD_TOKEN, monto=1500000, ruts=RUTS, pdf=True):
+def _dem(
+    db,
+    rol: str = "C-1-2026",
+    token: str | None = PJUD_TOKEN,
+    monto: int | None = 1500000,
+    ruts: list | None = RUTS,
+    pdf: bool | str | None = True,
+):
     """``pdf=True`` stores PDF bytes in the in-memory storage and keeps the key; ``""``/None as given."""
     d = DemandaPublica(
         rol=rol, tribunal="1º Juzgado", caratulado="A / B", fecha_ingreso=date(2026, 11, 1), litigantes=LIT,
@@ -167,6 +174,23 @@ def test_pdf_revoked_link_404(client, db):
     link.revoked_at = datetime.utcnow()
     db.commit()
     assert client.get(f"{BASE}{TOKEN}/pdf/{d.id}").json() == INVALID
+
+
+def test_pdf_never_serves_a_key_other_than_its_own_demand_pdf(client, db):
+    # Verifier A3: a tampered key must not reach other objects of the bucket.
+    otro = b"%PDF-1.4 resolucion de otra causa"
+    almacen().upload(otro, "cases/1/resolution_x.pdf", "application/pdf")
+    d = _dem(db, pdf="cases/1/resolution_x.pdf")
+    r = client.get(f"{BASE}{TOKEN}/pdf/{d.id}")
+    assert r.status_code == 404 and r.json() == INVALID and otro not in r.content
+
+
+def test_pdf_referrer_policy_and_no_validators(client, db):
+    d = _dem(db)
+    r = client.get(f"{BASE}{TOKEN}/pdf/{d.id}")
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["content-disposition"] == f'inline; filename="demanda-{d.id}.pdf"'
+    assert not {"etag", "last-modified", "set-cookie"} & set(r.headers)
 
 
 def test_existing_detail_route_still_works(client, db):
