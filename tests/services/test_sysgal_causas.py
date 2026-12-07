@@ -174,6 +174,12 @@ class TestOwnerByCase:
         db.commit()
         assert sysgal_owner_by_case(db) == {case.id: other.id}
 
+    def test_blocked_causa_gives_owner_like_an_active_one(self, db, lawyer, court):
+        case = self._setup(db, lawyer, court)
+        db.query(SysgalCausa).update({"estado": "bloqueada"})
+        db.commit()
+        assert sysgal_owner_by_case(db) == {case.id: lawyer.id}
+
     def test_terminated_causa_gives_no_owner(self, db, lawyer, court):
         self._setup(db, lawyer, court)
         db.query(SysgalCausa).update({"estado": "terminada"})
@@ -378,6 +384,18 @@ class TestRematchUnlinked:
         db.refresh(row)
         assert row.case_id is None
         assert stats["reenlazadas"] == 0
+
+    def test_blocked_unlinked_row_is_linked_like_an_active_one(self, db, lawyer, court):
+        from app.services.sysgal_causas import rematch_unlinked
+
+        case = _case(db, lawyer, court)
+        row = self._seed_unlinked(db, estado="bloqueada")
+
+        report = rematch_unlinked(db)
+
+        db.refresh(row)
+        assert (row.case_id, row.match_method) == (case.id, "rol+tribunal")
+        assert (report["candidatas"], report["reenlazadas"]) == (1, 1)
 
     def test_ambiguous_rows_stay_unlinked(self, db, lawyer, court):
         _case(db, lawyer, court, procedure="A")

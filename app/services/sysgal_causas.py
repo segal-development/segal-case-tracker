@@ -22,7 +22,7 @@ from app.models.sysgal_causa import SysgalCausa
 from app.models.sysgal_usuario import SysgalUsuario
 from app.services.contrato_estado import recompute_safely
 from app.services.lawyer_roster import clear_case_scope_cache
-from app.services.matriz_sysgal import ACTIVA, load_sysgal_state, reclassify_cases
+from app.services.matriz_sysgal import VIVAS, load_sysgal_state, reclassify_cases
 from app.services.sysgal_client import SysgalClient
 from app.services.sysgal_matching import AMBIGUA, CALZADA, match_causa, match_causas, normalize_rol
 
@@ -172,7 +172,7 @@ def rematch_unlinked(db: Session, dry_run: bool = False) -> dict:
         .filter(
             SysgalCausa.case_id.is_(None),
             SysgalCausa.eliminada.is_(False),
-            func.lower(func.trim(SysgalCausa.estado)) == ACTIVA,
+            func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS),
         )
         .order_by(SysgalCausa.id)
         .all()
@@ -218,7 +218,7 @@ def _reclassify_changed(db: Session, inputs_before: dict, terminadas_before: Opt
 def sysgal_owner_by_case(db: Session) -> dict[int, int]:
     """``{case_id: lawyer_id}`` for matched, active, non-eliminada causas whose responsible is mapped.
 
-    Only causas with ``estado = 'activa'`` count: a terminated Sysgal causa never decides an owner.
+    Only live causas (``estado`` activa or bloqueada) count: a terminated Sysgal causa never decides an owner.
     The lawyer also applies to the SIBLING cuadernos of a matched case (our cases with the same
     ``rol`` and ``court_id``), unless a sibling has its own matched causa, which keeps its own owner.
     If several causas point at one case, the most recently updated wins (ties: highest
@@ -233,7 +233,7 @@ def sysgal_owner_by_case(db: Session) -> dict[int, int]:
         .filter(
             SysgalCausa.case_id.isnot(None),
             SysgalCausa.eliminada.is_(False),
-            func.lower(func.trim(SysgalCausa.estado)) == ACTIVA,
+            func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS),
             SysgalUsuario.lawyer_id.isnot(None),
         )
         .order_by(func.coalesce(SysgalCausa.sysgal_updated_at, datetime.min), SysgalCausa.sysgal_id)

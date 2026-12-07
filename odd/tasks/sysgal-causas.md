@@ -17,7 +17,7 @@ Carla's decision: the real per-lawyer cartera comes from Sysgal (one responsible
   - The one-off full load (`full=True`) must not fail on a deadlock with the station's writes: retry the commit once after a rollback, or run in batches.
 
 ## Tasks
-- T2 backend S9, route: worker.
+- [x] T2 backend S9, route: worker.
 - T1 backend S2-S7, route: worker. Commit: after parent review.
 
 ## Log

@@ -27,6 +27,7 @@ from app.models.case_litigante import CaseLitigante
 from app.models.cliente_sysgal_estado import ClienteSysgalEstado
 from app.models.sysgal_causa import SysgalCausa
 from app.services.contrato_estado import recompute_safely
+from app.services.matriz_sysgal import VIVAS
 from app.services.sysgal_client import MAX_RUTS_PER_REQUEST, SysgalClient
 from app.utils.rut import clean_rut, format_rut
 
@@ -113,12 +114,12 @@ def parte_ruts_in_scope(
         .all()
     )
     ruts = {clean_rut(r) for (r,) in rows if r}
-    # The client of every active Sysgal causa (``rut_cliente``) is the first source of the contract state.
+    # The client of every live (activa or bloqueada) Sysgal causa (``rut_cliente``) is the first source of the contract state.
     cliente_rows = (
         db.query(SysgalCausa.rut_cliente)
         .filter(
             SysgalCausa.eliminada.is_(False),
-            func.lower(func.trim(SysgalCausa.estado)) == "activa",
+            func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS),
             SysgalCausa.rut_cliente.isnot(None),
             SysgalCausa.rut_cliente != "",
         )

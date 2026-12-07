@@ -19,6 +19,7 @@ from app.models.sysgal_incorporacion import SysgalIncorporacion
 from app.models.sysgal_usuario import SysgalUsuario
 from app.services import app_settings
 from app.services.lawyer_roster import resolved_owner_by_case
+from app.services.matriz_sysgal import VIVAS
 from app.services.sysgal_causas import sysgal_owner_by_case
 from app.services.sysgal_incorporacion import rol_year
 from app.services.sysgal_incorporacion_pjud import CHILE, _day_code
@@ -63,7 +64,9 @@ def _proposals(lawyers: list[Lawyer]):
 
 def _estado_bucket(estado: Optional[str]) -> str:
     key = (estado or "").strip().lower()
-    return key if key in ("activa", "terminada") else "otros"
+    if key in VIVAS:  # a blocked causa is not finished: it counts with the activas
+        return "activa"
+    return key if key == "terminada" else "otros"
 
 
 def _calce_counts(causas: list[tuple[Optional[int], Optional[str]]]) -> dict:

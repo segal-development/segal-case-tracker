@@ -20,7 +20,7 @@ from app.models.lawyer import Lawyer
 from app.models.sysgal_causa import SysgalCausa
 from app.models.sysgal_usuario import SysgalUsuario
 from app.services import app_settings
-from app.services.matriz_sysgal import ACTIVA
+from app.services.matriz_sysgal import VIVAS
 
 #: How long a process trusts its last read of the switch (a flush of the switch in this
 #: process invalidates it at once, see lawyer_roster._scope_cache_on_flush).
@@ -81,7 +81,7 @@ def sysgal_primary_owner_by_case(
         .filter(
             SysgalCausa.case_id.isnot(None),
             SysgalCausa.eliminada.is_(False),
-            func.lower(func.trim(SysgalCausa.estado)) == ACTIVA,
+            func.lower(func.trim(SysgalCausa.estado)).in_(VIVAS),
         )
     )
     if competencia is not None:

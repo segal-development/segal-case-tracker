@@ -16,6 +16,7 @@ from app.api.v1.hitos import _tribunal_key
 from app.models.court import Court
 from app.models.sysgal_causa import SysgalCausa
 from app.models.sysgal_incorporacion import SysgalIncorporacion
+from app.services.matriz_sysgal import VIVAS
 from app.services.sysgal_matching import AMBIGUA
 
 logger = logging.getLogger(__name__)
@@ -158,7 +159,7 @@ def encolar_incorporaciones(db: Session) -> dict:
     candidates = (
         db.query(SysgalCausa)
         .filter(
-            func.lower(SysgalCausa.estado) == "activa",
+            func.lower(SysgalCausa.estado).in_(VIVAS),
             SysgalCausa.eliminada.is_(False),
             SysgalCausa.case_id.is_(None),
             (SysgalCausa.match_method.is_(None)) | (SysgalCausa.match_method != AMBIGUA),
