@@ -362,7 +362,10 @@ class PublicoFechaDriver:
                 popup_task.cancel()
                 if not resp_task.done():
                     resp_task.cancel()
-        return parse_resultados(await resp.text())
+        cuerpo = await resp.text()
+        # A PJUD block must not look like "no rows" (it would also be taken as a refusal).
+        raise_if_rejected(cuerpo, getattr(resp, "url", "") or CONSULTA_FECHA_PATH)
+        return parse_resultados(cuerpo)
 
     async def abrir_detalle(self, fila: FilaResultado) -> str:
         """Click the row's lupa; return the modal HTML once "Litigantes" is loaded."""
@@ -390,6 +393,9 @@ class PublicoFechaDriver:
         await self._limiter("document")
         await self._pause()
         res = await self._page.evaluate(_FETCH_PDF_JS, {"url": PUBLICO_DOCU_URL, "valor": valor})
+        cuerpo = b"".join(base64.b64decode(c) for c in (res or {}).get("chunks", []))
         if not res or res.get("status") != 200 or "pdf" not in (res.get("ctype") or "").lower():
+            # A PJUD block must not look like "no PDF" (the causa would be marked unreadable).
+            raise_if_rejected(cuerpo[:4000].decode("latin-1"), PUBLICO_DOCU_URL)
             return None
-        return b"".join(base64.b64decode(c) for c in res.get("chunks", []))
+        return cuerpo
