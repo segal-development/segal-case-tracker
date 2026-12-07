@@ -68,6 +68,11 @@ def _process_state(monkeypatch, post):
     monkeypatch.setattr(telegram_notifier, "_disabled_warned", False, raising=False)
     monkeypatch.setattr(scheduler.settings, "TELEGRAM_BOT_TOKEN", FAKE_TOKEN)
     monkeypatch.setattr(scheduler.settings, "TELEGRAM_CHAT_ID", FAKE_CHAT)
+    # A PJUD-block marker left by an earlier test would pause the whole cycle after lawyer 1
+    # (CI flake 07/12: attempted [1] instead of [1, 2, 3]).
+    from app.services import pjud_bloqueo
+
+    monkeypatch.setattr(pjud_bloqueo, "_pendiente", False)
 
 
 async def _run_cycle(db, lawyer_ids, outcomes):
