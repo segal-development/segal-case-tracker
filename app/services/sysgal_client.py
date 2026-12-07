@@ -21,7 +21,7 @@ from typing import Any, Iterator, Optional
 
 import httpx
 
-from app.services.matriz_sysgal import MATRICES
+from app.services.matriz_sysgal import BLOQUEADA, MATRICES
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,9 @@ class SysgalCausaDTO:
     responsable_desde: Optional[date] = None
     # Sysgal's own matriz for the causa ("M1 Baja" | "M1 Alta" | "M2" | "M3"); None when absent/invalid.
     matriz: Optional[str] = None
+    # Blocked in Sysgal (activa=false there, but not finished): estado is "bloqueada".
+    bloqueada: bool = False
+    motivo_bloqueo: Optional[str] = None  # "MOROSIDAD" | "OTRO" | None
 
 
 @dataclass
@@ -163,7 +166,14 @@ def map_causa(raw: dict) -> SysgalCausaDTO:
     abogado_raw = raw.get("abogado")
     abogado: dict = abogado_raw if isinstance(abogado_raw, dict) else {}
     activa = raw.get("activa")
-    estado = ("activa" if activa else "terminada") if isinstance(activa, bool) else _text(raw.get("estado"))
+    # S9: a blocked causa comes with activa=false but is NOT finished; it must never read as terminada.
+    bloqueada = raw.get("bloqueada") is True
+    if bloqueada:
+        estado = BLOQUEADA
+    elif isinstance(activa, bool):
+        estado = "activa" if activa else "terminada"
+    else:
+        estado = _text(raw.get("estado"))
     return SysgalCausaDTO(
         sysgal_id=sysgal_id,
         rol=_text(raw.get("rol")) or "",
@@ -180,6 +190,8 @@ def map_causa(raw: dict) -> SysgalCausaDTO:
         eliminada=bool(raw.get("eliminada")),
         responsable_desde=_to_date(raw.get("responsable_desde")),
         matriz=_matriz(raw.get("matriz")),
+        bloqueada=bloqueada,
+        motivo_bloqueo=_text(raw.get("motivo_bloqueo")),
     )
 
 

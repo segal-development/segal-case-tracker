@@ -31,6 +31,7 @@ from app.models.movement import Movement
 from app.models.court import Court
 from app.models.liberacion import LIB_APLICADO, LiberacionRequest
 from app.models.sync_history import SyncHistory
+from app.models.sysgal_causa import SysgalCausa
 from app.models.document import Document
 from app.models.generated_document import GeneratedDocument
 from app.services.causa_activa import (
@@ -128,6 +129,10 @@ class CaseResponse(BaseModel):
     sysgal_estado_codigo: Optional[str] = None
     sysgal_vigencia_hasta: Optional[date] = None
     sysgal_synced_at: Optional[datetime] = None
+    # A linked (non-eliminada) Sysgal causa is blocked, e.g. for client morosity (S9). The causa is NOT
+    # finished: the case stays activa; the card/list show "Bloqueada por morosidad" / "Bloqueada en Sysgal".
+    sysgal_bloqueada: bool = False
+    sysgal_motivo_bloqueo: Optional[str] = None
     # Matriz de clasificación (M1 Baja/M1 Alta/M2/M3) — populated by
     # app.services.matriz_classifier.classify_case. See app/api/v1/matriz.py.
     matriz: Optional[str] = None
@@ -500,6 +505,36 @@ def _defendant_ruts_by_case(db: Session, case_ids) -> dict[int, list[str]]:
     for ruts in by_case.values():
         ruts.sort()
     return by_case
+
+
+def _sysgal_bloqueo_by_case(db: Session, case_ids) -> dict[int, Optional[str]]:
+    """``{case_id: motivo_bloqueo}`` for the cases with a blocked, non-eliminada Sysgal causa (one query).
+
+    Absent = not blocked. Several blocked causas: the most recently updated motivo wins, but a
+    known motivo is never replaced by a null one.
+    """
+    ids = list(case_ids)
+    if not ids:
+        return {}
+    rows = (
+        db.query(SysgalCausa.case_id, SysgalCausa.motivo_bloqueo)
+        .filter(
+            SysgalCausa.case_id.in_(ids),
+            SysgalCausa.bloqueada.is_(True),
+            SysgalCausa.eliminada.is_(False),
+        )
+        .order_by(func.coalesce(SysgalCausa.sysgal_updated_at, datetime.min), SysgalCausa.id)
+        .all()
+    )
+    by_case: dict[int, Optional[str]] = {}
+    for case_id, motivo in rows:
+        by_case[case_id] = motivo or by_case.get(case_id)
+    return by_case
+
+
+def _bloqueo_fields(bloqueos: dict[int, Optional[str]], case_id: int) -> dict:
+    """Kwargs for CaseResponse from a ``_sysgal_bloqueo_by_case`` result."""
+    return {"sysgal_bloqueada": case_id in bloqueos, "sysgal_motivo_bloqueo": bloqueos.get(case_id)}
 
 
 def _case_in_sysgal_states(case: Case) -> bool:
@@ -910,6 +945,9 @@ async def list_cases(
     # Defendant RUTs for this page (1 query, no N+1).
     ruts_by_case = _defendant_ruts_by_case(db, [c.id for c in cases])
 
+    # Sysgal blocks (e.g. morosidad) for this page (1 query, no N+1).
+    bloqueos = _sysgal_bloqueo_by_case(db, [c.id for c in cases])
+
     # Assigned-lawyer names for this page (1 query, no N+1) — asignación por nivel.
     assigned_ids = {c.assigned_lawyer_id for c in cases if c.assigned_lawyer_id}
     assigned_names = (
@@ -980,6 +1018,7 @@ async def list_cases(
             abogado_nombre=effective_names.get(case.effective_lawyer_id),
             is_priority=case.id in priority_ids,
             movimiento_nuevo=case.id in nuevo_ids,
+            **_bloqueo_fields(bloqueos, case.id),
             **_sysgal_fields(sysgal_info.get(case.id), case if _case_in_sysgal_states(case) else None),
         ))
 
@@ -1411,6 +1450,7 @@ async def get_case(
         abogado_id=case.effective_lawyer_id,
         abogado_nombre=_effective_lawyer_name(case),
         is_priority=bool(priority_case_ids(db, own_lawyer_id(db, current_lawyer), [case.id])),
+        **_bloqueo_fields(_sysgal_bloqueo_by_case(db, [case.id]), case.id),
         **_sysgal_fields(sysgal_info, case if _case_in_sysgal_states(case) else None),
     )
 

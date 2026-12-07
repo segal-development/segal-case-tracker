@@ -313,3 +313,29 @@ class TestMapCausaMatriz:
             assert map_causa(_raw(1, matriz="M9-zz")).matriz is None
             assert map_causa(_raw(2, matriz="M9-zz")).matriz is None
         assert sum("M9-zz" in r.getMessage() for r in caplog.records) == 1
+
+
+class TestMapCausaBloqueada:
+    """S9: Sysgal sends ``bloqueada`` / ``motivo_bloqueo``; a blocked causa is never "terminada"."""
+
+    def test_blocked_inactive_causa_is_bloqueada_not_terminada(self):
+        dto = map_causa(_raw(1, activa=False, bloqueada=True, motivo_bloqueo="MOROSIDAD"))
+        assert (dto.estado, dto.bloqueada, dto.motivo_bloqueo) == ("bloqueada", True, "MOROSIDAD")
+
+    def test_blocked_wins_over_activa_true(self):
+        dto = map_causa(_raw(1, activa=True, bloqueada=True, motivo_bloqueo="OTRO"))
+        assert (dto.estado, dto.bloqueada, dto.motivo_bloqueo) == ("bloqueada", True, "OTRO")
+
+    def test_blocked_with_null_motivo(self):
+        dto = map_causa(_raw(1, activa=False, bloqueada=True, motivo_bloqueo=None))
+        assert (dto.estado, dto.bloqueada, dto.motivo_bloqueo) == ("bloqueada", True, None)
+
+    @pytest.mark.parametrize("activa,estado", [(True, "activa"), (False, "terminada")])
+    def test_not_blocked_keeps_the_activa_mapping(self, activa, estado):
+        dto = map_causa(_raw(1, activa=activa, bloqueada=False, motivo_bloqueo=None))
+        assert (dto.estado, dto.bloqueada, dto.motivo_bloqueo) == (estado, False, None)
+
+    @pytest.mark.parametrize("activa,estado", [(True, "activa"), (False, "terminada")])
+    def test_absent_fields_keep_todays_behaviour(self, activa, estado):
+        dto = map_causa(_raw(1, activa=activa))
+        assert (dto.estado, dto.bloqueada, dto.motivo_bloqueo) == (estado, False, None)
