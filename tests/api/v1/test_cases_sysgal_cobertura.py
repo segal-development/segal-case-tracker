@@ -272,3 +272,14 @@ class TestDetailEnrichment:
     def test_detail_sin_dato(self, authed_client, dataset):
         resp = authed_client.get(f"/api/v1/cases/{dataset['sin_dato'].id}")
         assert resp.json()["case"]["sysgal_cobertura"] == "sin_dato"
+
+
+def test_terminada_and_caducado_chips_together_show_either(authed_client, db, admin, court):
+    """Carla 07/12: both chips active must list the terminadas OR the caducadas, not only cases that are both."""
+    terminada = _make_case(db, admin, court, "C-1-2024", terminada_en_sysgal=True, contrato_estado="activo")
+    caducada = _make_case(db, admin, court, "C-2-2024", terminada_en_sysgal=False, contrato_estado="caducado")
+    ambas = _make_case(db, admin, court, "C-3-2024", terminada_en_sysgal=True, contrato_estado="caducado")
+    activa = _make_case(db, admin, court, "C-4-2024", terminada_en_sysgal=False, contrato_estado="activo")
+    items = _by_id(authed_client.get("/api/v1/cases?per_page=100&terminada_sysgal=true&contrato=caducado"))
+    assert {terminada.id, caducada.id, ambas.id} <= set(items)
+    assert activa.id not in items

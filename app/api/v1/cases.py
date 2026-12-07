@@ -8,7 +8,7 @@ from typing import List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import nullslast, or_, func, not_, select
+from sqlalchemy import and_, nullslast, or_, func, not_, select
 
 from app.api.deps import (
     get_db,
@@ -803,8 +803,16 @@ async def list_cases(
     if cobertura:
         query = query.filter(_SYSGAL_STATE_FLAGS, *_cobertura_scope(cobertura, terminada_sysgal))
 
+    # "Terminada en Sysgal" + a contrato chip together list either set (OR), not their intersection
+    # (Carla 07/12: both chips on gave an empty list).
+    terminada_o_contrato = bool(contrato) and terminada_sysgal is True
+    if terminada_o_contrato and contrato:
+        query = query.filter(
+            or_(Case.terminada_en_sysgal.is_(True), and_(*_cobertura_scope(contrato, terminada_sysgal)))
+        )
+
     # Stored contract state filter (every case, not only the 3 states).
-    if contrato:
+    if contrato and not terminada_o_contrato:
         query = query.filter(*_cobertura_scope(contrato, terminada_sysgal))
 
     # Matriz de clasificación filter.
@@ -832,8 +840,8 @@ async def list_cases(
     elif patrocinio_pendiente is False:
         query = query.filter(Case.patrocinio_pendiente.is_(False))
 
-    # Terminada en Sysgal filter.
-    if terminada_sysgal is True:
+    # Terminada en Sysgal filter (already ORed above when a contrato chip is also on).
+    if terminada_sysgal is True and not terminada_o_contrato:
         query = query.filter(Case.terminada_en_sysgal.is_(True))
     elif terminada_sysgal is False:
         query = query.filter(Case.terminada_en_sysgal.is_(False))
