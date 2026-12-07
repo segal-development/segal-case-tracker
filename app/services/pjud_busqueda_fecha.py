@@ -81,19 +81,15 @@ def detalles_usados_hoy(db: Session, hoy: date) -> int:
     return total
 
 
+SIN_TOPE_DIARIO = 10**9  # what is "left" when PUBLICO_FECHA_MAX_DETALLES is 0 (no daily cap, S3.1)
+
+
 def presupuesto_restante(db: Session, hoy: date) -> int:
-    return max(0, int(settings.PUBLICO_FECHA_MAX_DETALLES) - detalles_usados_hoy(db, hoy))
-
-
-async def _leer_texto(driver, valor: str | None) -> str | None:
-    if not valor:
-        return None
-    try:
-        data = await driver.descargar_demanda(valor)
-        return (extraer_texto_pdf(data) or None) if data else None
-    except Exception:
-        logger.warning("Publico fecha: demand PDF read failed (non-fatal)")
-        return None
+    """Modal opens left on Chile day ``hoy``; a cap of 0 (or less) means no daily cap."""
+    tope = int(settings.PUBLICO_FECHA_MAX_DETALLES)
+    if tope <= 0:
+        return SIN_TOPE_DIARIO
+    return max(0, tope - detalles_usados_hoy(db, hoy))
 
 
 class _SinPresupuestoHora(Exception):
@@ -378,27 +374,26 @@ async def _procesar_filas(db, driver, b, filas, desde: date, hasta: date, courts
                 _upsert_revision(db, fila, tiene_abogado=False, demanda_id=existente[0])
                 db.commit()
                 continue
+            # estacion-resiliencia S3.2: modal only. The PDF text, its structure and the monto are
+            # read later by the backfill (``completar_pendientes``) with the stored token.
             modal = pf.parse_modal(html)
             valor = pf.extraer_valor_demanda(html)
-            if valor:
-                ritmo.reservar(db, bloquear=False)  # counted, never blocks: the modal is already paid
-            texto = await _leer_texto(driver, valor)
             d = DemandaPublica(
                 procedimiento=modal.procedimiento,
-                materia=modal.materia or de.extraer_materia(texto),
-                documento_codigo=de.extraer_documento_codigo(texto),
-                petitorio=de.separar_petitorio(texto),
+                materia=modal.materia,
+                documento_codigo=None,
+                petitorio=None,
                 rol=fila.rol,
                 tribunal=fila.tribunal,
                 court_id=courts.get(fila.tribunal.strip().lower()),
                 corte=pf.CORTES.get(CORTE_TODOS, "Todas las cortes"),
                 caratulado=modal.caratulado or fila.caratulado,
                 fecha_ingreso=fila.fecha,
-                texto_demanda=de.limpiar_texto(texto) or None,
+                texto_demanda=None,  # NULL = PDF not read yet (picked by the backfill when a token exists)
                 litigantes=_litigantes_json(litigantes),
                 partes_rut=_partes_rut_json(litigantes),
                 pjud_doc_token=valor or None,
-                monto=de.extraer_monto(texto),
+                monto=None,
                 encontrada_at=datetime.utcnow(),
             )
             db.add(d)
@@ -471,6 +466,87 @@ def _reintentables(b: BusquedaPublica, tribunales: list[str]) -> list[str]:
     ]
 
 
+# --- estacion-resiliencia S3.3: one search per date range ----------------------------------------
+_UNICA = "busqueda_unica"  # {busqueda id: True (single search used) / False (refused, per-tribunal loop)}
+#: A single-search answer whose row count is a multiple of this looks cut by a PJUD result cap.
+UNICA_CONTEO_REDONDO = 100
+
+
+def _unica_estado(db: Session, busqueda_id: int) -> bool | None:
+    """What the single search did for this search so far (None = never answered)."""
+    estado = None
+    for (cont,) in db.query(BusquedaFechaRun.contadores).all():
+        valor = ((cont or {}).get(_UNICA) or {}).get(str(busqueda_id))
+        if valor is not None:
+            estado = bool(valor) if estado is None else (estado and bool(valor))
+    return estado
+
+
+def _registrar_unica(db: Session, hoy: date, busqueda_id: int, usada: bool) -> None:
+    """Record in the day's run counters whether the single search was used (observability)."""
+    run = db.query(BusquedaFechaRun).filter_by(fecha=hoy, corte=CORTE_TODOS).one_or_none()
+    if run is None:
+        run = BusquedaFechaRun(
+            fecha=hoy, corte=CORTE_TODOS, status="done", contadores={}, started_at=datetime.utcnow()
+        )
+        db.add(run)
+    marcas = dict((run.contadores or {}).get(_UNICA) or {})
+    marcas[str(busqueda_id)] = bool(usada)
+    run.contadores = {**(run.contadores or {}), _UNICA: marcas}
+    db.commit()
+
+
+def _unica_sospechosa(filas: list, catalogo: int) -> str | None:
+    """Why a single-search answer cannot be trusted as complete, or None.
+
+    No PJUD result cap is documented, so a round count (multiple of 100, including 0) or rows
+    from a single tribunal while the catalogue has several are treated as refused: the
+    per-tribunal loop then covers the range with no loss.
+    """
+    if len(filas) % UNICA_CONTEO_REDONDO == 0:
+        return f"{len(filas)} rows (possible PJUD result cap)"
+    if catalogo > 1 and len({(f.tribunal or "").strip().lower() for f in filas}) <= 1:
+        return "rows from a single tribunal"
+    return None
+
+
+class _UnicaRechazada(Exception):
+    """PJUD refused (or cut) the single search: fall back to the per-tribunal loop."""
+
+
+async def _busqueda_unica(db, driver, b, tribunales: list[str], courts: dict, hoy: date, cap: list[int], ritmo: _Ritmo) -> bool:
+    """S3.3: corte "Todos" and no tribunal, one call per run of days not closed in the cache.
+
+    Returns False when the daily cap left rows pending. Raises ``_UnicaRechazada`` when PJUD
+    refused it (validation popup, error, no response) or the answer looks cut. Only when every
+    row was processed are the days marked reviewed, for every catalogue tribunal.
+    """
+    nombres = dict(db.query(TribunalPublico.value, TribunalPublico.nombre).all())
+    servidos = [set(_servir_desde_cache(db, b, t, nombres.get(t), hoy)) for t in tribunales]
+    cerrados = set.intersection(*servidos) if servidos else set()
+    faltan = [d for d in _dias(b.desde, b.hasta) if d not in cerrados]
+    completo = True
+    for desde, hasta in _tramos(faltan):
+        ritmo.reservar(db)
+        try:
+            filas = await driver.buscar_todos(desde, hasta)
+        except (PJUDBlockedError, _SinPresupuestoHora):
+            raise
+        except Exception as exc:
+            raise _UnicaRechazada(_error_text(exc)) from exc
+        motivo = _unica_sospechosa(filas, len(tribunales))
+        if motivo:
+            raise _UnicaRechazada(motivo)
+        if _unica_estado(db, b.id) is not True:
+            _registrar_unica(db, hoy, b.id, True)
+        if not await _procesar_filas(db, driver, b, filas, desde, hasta, courts, hoy, cap, ritmo):
+            completo = False
+    if completo and faltan:
+        for t in tribunales:
+            _marcar_dias(db, t, faltan)
+    return completo
+
+
 async def procesar_busqueda(
     db: Session,
     driver,
@@ -494,6 +570,11 @@ async def procesar_busqueda(
     before each detail, and an hourly budget of PJUD actions; when spent the search stays
     ``en_curso`` with ``pausa_hasta`` at the start of the next hour. The daily cap works the same
     way, pausing until the next 00:00 Chile time (S25).
+
+    S3.3: a "todos" search first tries ONE search with corte "Todos" and no tribunal
+    (``driver.buscar_todos``). If PJUD refuses it, the per-tribunal loop runs instead (and the
+    refusal is remembered for this search); on success every catalogue tribunal is reviewed.
+    ``resumen["busqueda_unica"]`` says whether the single search was used.
     """
     hoy = hoy or _chile_today()
     ahora_dado = ahora is not None
@@ -505,7 +586,7 @@ async def procesar_busqueda(
     b.tribunales_total = len(tribunales)
     b.pausa_hasta = None
     db.commit()
-    resumen = {"tope": False}
+    resumen = {"tope": False, "busqueda_unica": False}
     if not tribunales:
         b.estado, b.ultimo_error, b.terminada_at = "fallida", "No hay tribunales para buscar.", datetime.utcnow()
         db.commit()
@@ -514,6 +595,45 @@ async def procesar_busqueda(
     cap = [presupuesto_restante(db, hoy)]
     posicion = b.tribunales_revisados + len(b.tribunales_fallidos_detalle or {})
     cola = tribunales[posicion:] + [v for v in _reintentables(b, tribunales) if v not in tribunales[posicion:]]
+    if (
+        list(b.tribunales or []) == [TODOS]
+        and posicion == 0
+        and hasattr(driver, "buscar_todos")
+        and _unica_estado(db, b.id) is not False
+    ):
+        try:
+            completo = await _busqueda_unica(db, driver, b, tribunales, courts, hoy, cap, ritmo)
+        except _SinPresupuestoHora:
+            db.rollback()
+            b = db.get(BusquedaPublica, b.id)
+            b.estado = "en_curso"
+            b.pausa_hasta = ritmo.proxima_hora()
+            db.commit()
+            resumen["tope_hora"] = True
+            resumen["busqueda_unica"] = _unica_estado(db, b.id) is True
+            return resumen
+        except PJUDBlockedError:
+            db.rollback()  # PJUD block (S1): not a refusal; the scheduler pauses
+            raise
+        except _UnicaRechazada as exc:
+            db.rollback()
+            b = db.get(BusquedaPublica, b.id)
+            logger.warning("Publico fecha: single search refused, per-tribunal loop (%s)", exc)
+            _registrar_unica(db, hoy, b.id, False)
+        else:
+            resumen["busqueda_unica"] = True
+            if not completo:
+                b.estado = "en_curso"
+                b.pausa_hasta = ritmo.proxima_medianoche()  # S25
+                db.commit()
+                resumen["tope"] = True
+                return resumen
+            b.tribunales_fallidos_detalle = {}
+            b.tribunales_fallidos = 0
+            b.tribunales_revisados = len(tribunales)
+            b.busquedas_ok += 1
+            db.commit()
+            cola = []
     seguidos = 0
     for i, trib in enumerate(cola):
         try:
@@ -577,8 +697,21 @@ def _pendientes_pjud(db: Session) -> list[tuple[DemandaPublica, str]]:
     return [(d, valores[d.tribunal.strip().lower()]) for d in filas if d.tribunal.strip().lower() in valores]
 
 
+def _pdf_pendiente_q(db: Session):
+    """S3.2: causas with a PJUD token whose demand PDF was never read (``texto_demanda`` NULL).
+
+    ``partes_rut`` must be set (the modal was read). ``texto_demanda`` = "" means read, nothing
+    readable: never picked again.
+    """
+    return db.query(DemandaPublica).filter(
+        DemandaPublica.partes_rut.isnot(None),
+        DemandaPublica.pjud_doc_token.isnot(None),
+        DemandaPublica.texto_demanda.is_(None),
+    )
+
+
 def hay_pendientes_backfill(db: Session) -> bool:
-    return bool(_pendientes_pjud(db))
+    return bool(_pendientes_pjud(db)) or db.query(_pdf_pendiente_q(db).exists()).scalar()
 
 
 def backfill_con_presupuesto(db: Session, hoy: date, ahora: datetime | None = None) -> bool:
@@ -600,46 +733,167 @@ def _completar_montos(db: Session) -> None:
     db.commit()
 
 
+def _aplicar_texto(d: DemandaPublica, texto: str | None) -> None:
+    """Store the read PDF text and what is derived from it (never overwrites modal data)."""
+    texto = texto or None
+    d.texto_demanda = de.limpiar_texto(texto) or ""  # "" = read, nothing readable: never retried
+    d.materia = d.materia or de.extraer_materia(texto)
+    d.documento_codigo = d.documento_codigo or de.extraer_documento_codigo(texto)
+    if not d.petitorio:
+        d.petitorio = de.separar_petitorio(texto)
+    if d.monto is None:
+        d.monto = de.extraer_monto(texto)
+
+
+def _texto_pdf(data: bytes | None) -> str | None:
+    """Text of the PDF bytes; ``None`` when there was no PDF. Extraction errors read as empty."""
+    if not data:
+        return None
+    try:
+        return extraer_texto_pdf(data) or ""
+    except Exception:
+        logger.warning("Publico fecha backfill: PDF text extraction failed")
+        return ""
+
+
+def _fallo_backfill(db: Session, resumen: dict, estado: dict, exc: BaseException, que: str) -> None:
+    db.rollback()
+    logger.warning("Publico fecha backfill: %s failed (%s)", que, _error_text(exc))
+    resumen["fallos"] += 1
+    estado["seguidos"] += 1
+
+
+#: How long a search answer (its ~30 min detalle tokens) is reused inside one backfill run.
+VIGENCIA_BUSQUEDA = timedelta(minutes=20)
+
+
+async def _filas_vigentes(db, driver, ritmo: _Ritmo, cache: dict, valor: str, fecha: date) -> list:
+    """Search tribunal+day, reusing an answer of this same run while its detalle tokens are fresh."""
+    hit = cache.get((valor, fecha))
+    if hit is not None and ritmo.reloj() - hit[0] <= VIGENCIA_BUSQUEDA:
+        return hit[1]
+    ritmo.reservar(db)
+    filas = await driver.buscar(CORTE_TODOS, valor, fecha, fecha)
+    cache[(valor, fecha)] = (ritmo.reloj(), filas)
+    return filas
+
+
+async def _leer_pdfs(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], resumen: dict, estado: dict) -> None:
+    """S3.2: read the demand PDF of saved causas with the stored token, inside the hourly budget.
+
+    No search and no modal when the stored token works. When docu.php gives no PDF (an expired
+    token looks the same), the modal is re-opened ONCE (search of tribunal+day + modal) and the
+    PDF read with its fresh token; still nothing → marked read (``""``) and never retried.
+    """
+    valores = _valor_tribunal(db)
+    cache: dict = {}
+    for d in _pdf_pendiente_q(db).order_by(DemandaPublica.id).all():
+        if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
+            return
+        try:
+            ritmo.reservar(db)
+        except _SinPresupuestoHora:
+            resumen["tope_hora"] = True
+            return
+        await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
+        try:
+            texto = _texto_pdf(await driver.descargar_demanda(d.pjud_doc_token))
+        except PJUDBlockedError:
+            db.rollback()
+            raise
+        except Exception as exc:
+            logger.warning("Publico fecha backfill: PDF read failed, re-opening (%s)", _error_text(exc))
+            texto = None
+        if texto is not None:
+            _aplicar_texto(d, texto)
+            db.commit()
+            resumen["pdfs"] += 1
+            estado["seguidos"] = 0
+            continue
+        valor = valores.get((d.tribunal or "").strip().lower())
+        if valor is None or d.fecha_ingreso is None:
+            _aplicar_texto(d, None)  # cannot be re-opened: nothing more to read
+            db.commit()
+            continue
+        if cap[0] <= 0:
+            resumen["tope"] = True
+            return
+        try:
+            filas = await _filas_vigentes(db, driver, ritmo, cache, valor, d.fecha_ingreso)
+            fila = next((f for f in filas if (f.rol, f.tribunal.strip().lower()) == (d.rol, d.tribunal.strip().lower())), None)
+            nuevo = None
+            if fila is not None:
+                ritmo.reservar(db)
+                cap[0] -= 1
+                _registrar_detalle(db, hoy)
+                await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
+                nuevo = pf.extraer_valor_demanda(await driver.abrir_detalle(fila))
+            data = None
+            if nuevo:
+                d.pjud_doc_token = nuevo
+                ritmo.reservar(db, bloquear=False)  # counted, never blocks: the modal is already paid
+                data = await driver.descargar_demanda(nuevo)
+            _aplicar_texto(d, _texto_pdf(data))
+            db.commit()
+            resumen["pdfs"] += 1 if data else 0
+            estado["seguidos"] = 0
+        except _SinPresupuestoHora:
+            db.rollback()
+            resumen["tope_hora"] = True
+            return
+        except PJUDBlockedError:
+            db.rollback()
+            raise
+        except Exception as exc:
+            _fallo_backfill(db, resumen, estado, exc, "PDF re-open")
+
+
 async def completar_pendientes(
     db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None, sleep=None, rng=None, reloj=None
 ) -> dict:
-    """Fill RUTs and the PJUD token of saved causas by re-opening them (one search per tribunal+day).
+    """S24.4 + S3.2 backfill of saved causas, inside the S22 hourly budget and the daily modal cap.
 
-    Counted in the S22 hourly budget and the daily modal cap; resumable (a causa is done once
-    ``partes_rut`` is not NULL) and idempotent. A causa the search no longer returns, or whose
-    modal has no parties, is marked ``[]`` and not retried. Monto comes from the stored text.
+    1. RUTs and PJUD token of causas never read for them, re-opening each (one search per
+       tribunal+day). A causa the search no longer returns is marked ``[]`` and not retried.
+    2. The demand PDF of causas saved modal-only (token, no text yet): text, structure, monto.
+    Resumable and idempotent. Monto of causas that already have text comes from that text.
     """
     hoy = hoy or _chile_today()
     ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
-    resumen = {"completadas": 0, "fallos": 0}
+    resumen = {"completadas": 0, "fallos": 0, "pdfs": 0}
+    estado = {"seguidos": 0}
     _completar_montos(db)
     cap = [presupuesto_restante(db, hoy)]
+    await _completar_ruts(db, driver, ritmo, hoy, cap, resumen, estado)
+    if not (resumen.get("tope_hora") or resumen.get("tope") or estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS):
+        await _leer_pdfs(db, driver, ritmo, hoy, cap, resumen, estado)
+    return resumen
+
+
+async def _completar_ruts(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], resumen: dict, estado: dict) -> None:
+    """S24.4: RUTs and PJUD token of causas never read for them (``partes_rut`` NULL)."""
     grupos: dict[tuple[str, date | None], list[DemandaPublica]] = {}
     for d, valor in _pendientes_pjud(db):
         grupos.setdefault((valor, d.fecha_ingreso), []).append(d)
-    seguidos = 0
     for (valor, fecha), demandas in grupos.items():
         if fecha is None:
             continue
         if cap[0] <= 0:
             resumen["tope"] = True
-            break
+            return
         try:
             ritmo.reservar(db)
             filas = await driver.buscar(CORTE_TODOS, valor, fecha, fecha)
         except _SinPresupuestoHora:
             resumen["tope_hora"] = True
-            break
+            return
         except PJUDBlockedError:
             db.rollback()
             raise
         except Exception as exc:
-            db.rollback()
-            logger.warning("Publico fecha backfill: search failed (%s)", _error_text(exc))
-            resumen["fallos"] += 1
-            seguidos += 1
-            if seguidos >= FRENO_FALLOS_SEGUIDOS:
-                break
+            _fallo_backfill(db, resumen, estado, exc, "search")
+            if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
+                return
             continue
         por_rol = {(f.rol, f.tribunal.strip().lower()): f for f in filas}
         for d in demandas:
@@ -650,7 +904,7 @@ async def completar_pendientes(
                 continue
             if cap[0] <= 0:
                 resumen["tope"] = True
-                break
+                return
             try:
                 ritmo.reservar(db)
                 cap[0] -= 1
@@ -661,20 +915,14 @@ async def completar_pendientes(
                 d.pjud_doc_token = d.pjud_doc_token or pf.extraer_valor_demanda(html)
                 db.commit()
                 resumen["completadas"] += 1
-                seguidos = 0
+                estado["seguidos"] = 0
             except _SinPresupuestoHora:
                 resumen["tope_hora"] = True
-                break
+                return
             except PJUDBlockedError:
                 db.rollback()
                 raise
             except Exception as exc:
-                db.rollback()
-                logger.warning("Publico fecha backfill: row failed (%s)", _error_text(exc))
-                resumen["fallos"] += 1
-                seguidos += 1
-                if seguidos >= FRENO_FALLOS_SEGUIDOS:
-                    break
-        if resumen.get("tope_hora") or resumen.get("tope") or seguidos >= FRENO_FALLOS_SEGUIDOS:
-            break
-    return resumen
+                _fallo_backfill(db, resumen, estado, exc, "row")
+                if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
+                    return

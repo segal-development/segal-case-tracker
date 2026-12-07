@@ -53,7 +53,7 @@ class FakeDriver:
             raise RuntimeError("modal failed")
         return (FIX / MODALES[fila.rol]).read_text(encoding="utf-8")
 
-    async def descargar_demanda(self, valor):
+    async def descargar_demanda(self, valor) -> "bytes | None":
         self.pdfs.append(valor)
         if isinstance(self.pdf, Exception):
             raise self.pdf
@@ -140,6 +140,7 @@ async def test_todos_with_empty_catalogue_is_fallida(db):
 @pytest.mark.asyncio
 async def test_stored_fields_pdf_text_and_no_rut(db):
     await _proc(db, FakeDriver(), _busq(db))
+    await svc.completar_pendientes(db, FakeDriver(), hoy=HOY)  # S3.2: the PDF is read by the backfill
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     assert d.tribunal == TRIB
     assert d.caratulado == "BANCO EJEMPLO S.A./FICTICIA TRES"

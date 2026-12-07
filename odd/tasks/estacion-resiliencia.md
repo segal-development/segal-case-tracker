@@ -16,7 +16,7 @@ What happened on 04/12/2026: the PJUD started rejecting the 5G connection ("La U
 ## Tasks
 
 - [x] **T1** — S1 + S2: block detection, global pause (`pjud_bloqueo_hasta` goal), Telegram alert, the search skips when tracking is unhealthy. Backend + scraper + scheduler + tests.
-- [ ] **T2** — S3.1 + S3.2 + S3.3: pacing defaults, modal-only during the search with PDF in the backfill, single search with fallback. Service + scraper + tests.
+- [x] **T2** — S3.1 + S3.2 + S3.3: pacing defaults, modal-only during the search with PDF in the backfill, single search with fallback. Service + scraper + tests.
 - [x] **T3** — S4: launcher in the repo, installer from the Mac, docs.
 - [ ] **T4** — S5: remove the env overrides on the station (via the S4 installer) after T2 is deployed.
 
@@ -27,3 +27,4 @@ What happened on 04/12/2026: the PJUD started rejecting the 5G connection ("La U
 - **L3 (04/12 17:11):** search #4 finished `lista`, 230/230 tribunals, 721 causas, after reopening 1 failed tribunal (backup taken first). It ran over the phone hotspot (191.127.233.170) with the pace doubled (120/h, 1000/day) at Marcelo's choice.
 - **L4 (04/12):** evidence. The 5G IPs 186.11.48.255, 186.11.98.173 and 181.42.244.101 were all rejected. A human could open "Consulta causas" in the station's Chrome over the phone hotspot. Over the phone, Carla's sync completed at 14:19. Headless probes are rejected even from good IPs, so they are not valid evidence.
 - **L5 (04/12):** recommendation pending Marcelo's decision. A second SIM or modem only for the public search, so a block never touches tracking.
+- **L6 (07/12):** T2 built. Not verified live: whether PJUD accepts corte "Todos" with the "Todos" tribunal option, and how long the docu token lives. The truncation heuristic treats a count that is a multiple of 100, or rows from a single tribunal, as refused, and then falls back to the per-tribunal loop. The single search only applies to searches over all tribunals.

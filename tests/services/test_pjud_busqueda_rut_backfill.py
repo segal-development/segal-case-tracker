@@ -35,6 +35,9 @@ async def test_capture_at_save_ruts_token_and_monto(db):
     await svc.procesar_busqueda(db, FakeDriver(), _busq(db), hoy=HOY)
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     assert d.pjud_doc_token == "FAKE.JWT.DEMANDA-2"
+    assert d.monto is None  # S3.2: the monto comes from the PDF, read later by the backfill
+    await _bf(db, FakeDriver())
+    db.refresh(d)
     assert d.monto == 1500000
     assert {"rol": "DDO.", "nombre": "DEMANDADA FICTICIA TRES", "rut": "66666666-6"} in d.partes_rut
     assert {"rol": "DTE.", "nombre": "BANCO EJEMPLO S.A", "rut": "33333333-3"} in d.partes_rut or any(

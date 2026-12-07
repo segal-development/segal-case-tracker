@@ -53,7 +53,7 @@ def test_defaults():
     f = settings.model_fields
     assert f["PUBLICO_PAUSA_TRIBUNAL_S"].default == 60
     assert f["PUBLICO_PAUSA_DETALLE_S"].default == 20
-    assert f["PUBLICO_MAX_ACCIONES_HORA"].default == 60
+    assert f["PUBLICO_MAX_ACCIONES_HORA"].default == 90  # estacion-resiliencia S3.1
 
 
 @pytest.mark.asyncio

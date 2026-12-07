@@ -170,7 +170,9 @@ async def test_every_attempt_goes_through_the_driver_so_failed_ones_are_counted(
 
 @pytest.mark.asyncio
 async def test_cap_exhaustion_still_stops_without_recording_a_failure(db, monkeypatch):
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+    # 0 now means "no daily cap" (estacion-resiliencia S3.1): exhaust a cap of 1 instead.
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
+    svc._registrar_detalle(db, HOY)
     b, trs = _b(db, 2)
     res = await _run(db, FakeDriver(tribunales=trs), b)
     assert res["tope"] is True and b.tribunales_fallidos == 0 and b.tribunales_revisados == 0

@@ -199,13 +199,13 @@ class Settings(BaseSettings):
     # On-request PJUD public "Búsqueda por Fecha" (Invitado): civil causas with no defendant lawyer.
     # Station only (PJUD egress). Off by default.
     PUBLICO_FECHA_ENABLED: bool = False
-    PUBLICO_FECHA_MAX_DETALLES: int = 150       # daily cap on modal + document reads
+    PUBLICO_FECHA_MAX_DETALLES: int = 0         # daily cap on modal reads; 0 = no daily cap (S3.1)
     # Slow pace of public searches (S22): pauses carry +/-25% random jitter.
     PUBLICO_PAUSA_TRIBUNAL_S: int = 60          # pause between tribunals
     PUBLICO_PAUSA_DETALLE_S: int = 20           # pause before each detail (modal) open
     PUBLICO_API_BASE_URL: str = ""              # public base of this API for the Excel "URL PDF" links; "" = request base
     PJUD_BLOQUEO_PAUSA_HORAS: int = 6          # S1: hours every PJUD job pauses after the F5 rejection page
-    PUBLICO_MAX_ACCIONES_HORA: int = 60         # searches + modals + PDFs per Chile hour; 0 = no hourly cap
+    PUBLICO_MAX_ACCIONES_HORA: int = 90         # searches + modals + PDFs per Chile hour; 0 = no hourly cap
     # Allow-list of client IPs/CIDRs for the Sysgal patrocinio endpoint (comma-separated).
     # Empty = no restriction. Defense in depth: the API key is the real gate.
     SYSGAL_API_ALLOWED_IPS: str = ""
