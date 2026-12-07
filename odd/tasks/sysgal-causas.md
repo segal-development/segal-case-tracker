@@ -10,10 +10,17 @@ Carla's decision: the real per-lawyer cartera comes from Sysgal (one responsible
 - S6. Ownership precedence is NOT switched in this unit (no change to resolved_owner_by_case, alerts, cartera). Prepare a pure function `sysgal_owner_by_case(db) -> {case_id: lawyer_id}` (matched causas whose usuario is mapped, not eliminada) with tests, for the follow-up unit that switches precedence behind a setting.
 - S7. Strict TDD, tests first, RED seen, all HTTP mocked (no network): client pagination (follows siguiente_desde_id, stops on null, page cap, limit max 500, filters passed), field mapping incl. optional extras and unknown fields, key never logged; upserts idempotent; matching (rol+tribunal with °/º, rol+rut fallback, ambiguous → null, eliminada); report numbers; mapping endpoint admin-only (lawyer/auditor 403); sysgal_owner_by_case. Existing tests keep passing (the case_merge metadata tests included).
 - S8. Out of scope: switching ownership, scheduling, frontend, e-mail, Sysgal clientes_estado behaviour.
+- S9. Blocked causas (L3). Sysgal now sends `bloqueada` (bool) and `motivo_bloqueo` ("MOROSIDAD" | "OTRO" | null) per causa; a block or unblock updates its `updated_at`.
+  - A blocked causa has `activa=false`, but it is NOT finished. When `bloqueada` is true, the stored estado is `"bloqueada"`, never `"terminada"`. It therefore does not set `terminada_en_sysgal`, and the case stays in tracking and the semáforo (mora block switch stays off).
+  - Store `bloqueada` and `motivo_bloqueo` on `sysgal_causas` (new migration). Expose them on the case, so the case card and the case list can show "Bloqueada por morosidad" / "Bloqueada en Sysgal".
+  - A case already marked `terminada_en_sysgal` only because its Sysgal causa was blocked is corrected on the next sync that receives the causa (reclassify + recompute through the existing path).
+  - The one-off full load (`full=True`) must not fail on a deadlock with the station's writes: retry the commit once after a rollback, or run in batches.
 
 ## Tasks
+- T2 backend S9, route: worker.
 - T1 backend S2-S7, route: worker. Commit: after parent review.
 
 ## Log
 L1. Marcelo, 2026-11-09: "vamos a tener que hacer una conexion... entre Sysgal y nuestro sistema para poder obtener realmente la cantidad de causas de cada abogado... traer todas las causas de Benjaamin que tiene en Sysgaal y hacer el match con lo que tenemos par alimentar eso".
 L2. Sysgal reply 2026-11-09: see S1. Marcelo: "SI dale" to preparing our side before the endpoints ship.
+L3. 07/12: Carla could not find C-2166-2023. Sysgal explained that the causa is blocked for morosity since 31/10, `activa=false`, and has had no movement since. Our client maps `activa=false` to terminada. Sysgal shipped `bloqueada`/`motivo_bloqueo` (ITDS PR #448/#449). Marcelo chose "Activa, con aviso 'Bloqueada por morosidad'".
