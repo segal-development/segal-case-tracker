@@ -44,7 +44,7 @@ async def _hook(db, now=NOW, egress=(True, "9.9.9.9", "allowed")):
 def test_defaults():
     f = settings.model_fields
     assert f["PUBLICO_FECHA_ENABLED"].default is False
-    assert f["PUBLICO_FECHA_MAX_DETALLES"].default == 150
+    assert f["PUBLICO_FECHA_MAX_DETALLES"].default == 0  # estacion-resiliencia S3.1: no daily cap
     assert "PUBLICO_FECHA_AFTER_HOUR" not in f and "PUBLICO_FECHA_CORTES" not in f
 
 
@@ -207,9 +207,26 @@ async def test_stale_catalogue_triggers_a_run(db):
 async def test_exhausted_daily_budget_skips_the_pending_search(db, monkeypatch):
     _pendiente(db)
     _catalogo(db)
-    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+    from app.services import pjud_busqueda_fecha as svc
+
+    # 0 now means "no daily cap" (S3.1), so exhaust a cap of 1 instead.
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
+    svc._registrar_detalle(db, NOW.date())
     run, _ = await _hook(db)
     run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_daily_cap_zero_means_no_cap_and_the_pending_search_runs(db, monkeypatch):
+    from app.services import pjud_busqueda_fecha as svc
+
+    _pendiente(db)
+    _catalogo(db)
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+    for _ in range(300):
+        svc._registrar_detalle(db, NOW.date())
+    run, _ = await _hook(db)
+    run.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -389,6 +406,23 @@ async def test_causa_pending_backfill_triggers_a_run(db):
     run, eg = await _hook(db)
     run.assert_awaited_once()
     eg.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_causa_waiting_for_its_pdf_triggers_a_run(db):
+    """estacion-resiliencia S3.2: a modal-only causa (token, no text yet) is backfill work."""
+    from app.models.demanda_publica import DemandaPublica
+
+    _catalogo(db)
+    db.add(DemandaPublica(rol="C-3-2026", tribunal="A", caratulado="x", fecha_ingreso=date(2026, 11, 1),
+                          litigantes=[], partes_rut=[], pjud_doc_token="T.T.T"))
+    db.commit()
+    run, _ = await _hook(db)
+    run.assert_awaited_once()
+    db.query(DemandaPublica).one().texto_demanda = ""  # read: nothing left to do
+    db.commit()
+    run, _ = await _hook(db)
+    run.assert_not_called()
 
 
 @pytest.mark.asyncio

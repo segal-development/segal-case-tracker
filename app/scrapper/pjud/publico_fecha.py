@@ -276,6 +276,25 @@ class PublicoFechaDriver:
         await page.wait_for_function(_TRIBUNALES_LOADED_JS, timeout=30000)
         self._corte = corte
 
+    async def _opcion_todos(self) -> str:
+        """Value of the "all tribunals" option of #fecTribunal (S3.3).
+
+        Prefers an option labelled "Todos"; else the placeholder "0", else "". Raises when the
+        list has none, so the caller falls back to the per-tribunal loop.
+        """
+        opts = await self._page.eval_on_selector_all(
+            "#fecTribunal option",
+            "els => els.map(e => [e.value, (e.textContent || '').trim()])",
+        )
+        for v, n in opts:
+            if "todos" in (n or "").lower():
+                return v
+        valores = [v for v, _ in opts]
+        for v in ("0", ""):
+            if v in valores:
+                return v
+        raise RuntimeError("#fecTribunal has no 'Todos' option")
+
     async def _select_tribunal(self, tribunal: str) -> None:
         page = self._page
         for _ in range(2):
@@ -295,7 +314,16 @@ class PublicoFechaDriver:
     async def _cerrar_detalle(self) -> None:
         await self._page.evaluate(_CERRAR_DETALLE_JS)
 
-    async def buscar(self, corte: str, tribunal: str, desde: date, hasta: date) -> list[FilaResultado]:
+    async def buscar_todos(self, desde: date, hasta: date) -> list[FilaResultado]:
+        """S3.3: one search with corte "Todos" and no specific tribunal.
+
+        Raises like ``buscar`` (``RuntimeError("PJUD rejected the search: ...")`` on the page's
+        validation popup, a timeout when PJUD does not answer) so the caller can fall back.
+        """
+        return await self.buscar("0", None, desde, hasta)
+
+    async def buscar(self, corte: str, tribunal: str | None, desde: date, hasta: date) -> list[FilaResultado]:
+        """Search one tribunal; ``tribunal=None`` selects the "Todos" option (S3.3)."""
         try:
             return await self._buscar_una(corte, tribunal, desde, hasta)
         except Exception as exc:
@@ -306,7 +334,7 @@ class PublicoFechaDriver:
             self._corte = None
             return await self._buscar_una(corte, tribunal, desde, hasta)
 
-    async def _buscar_una(self, corte: str, tribunal: str, desde: date, hasta: date) -> list[FilaResultado]:
+    async def _buscar_una(self, corte: str, tribunal: str | None, desde: date, hasta: date) -> list[FilaResultado]:
         await self._open_form()
         page = self._page
         if await page.evaluate(_FORM_PRESENTE_JS) is False:
@@ -315,7 +343,7 @@ class PublicoFechaDriver:
         await self._pause()
         await self._cerrar_detalle()
         await self._select_corte(str(corte))
-        tribunal = str(tribunal)
+        tribunal = await self._opcion_todos() if tribunal is None else str(tribunal)
         await self._select_tribunal(tribunal)
         await page.evaluate(_SET_DATES_JS, [desde.strftime("%d/%m/%Y"), hasta.strftime("%d/%m/%Y")])
         await page.wait_for_function(_BUSCAR_LISTO_JS, timeout=_BUSCAR_LISTO_TIMEOUT_MS)
@@ -353,7 +381,12 @@ class PublicoFechaDriver:
         return await page.inner_html("#modalDetalleCivil")
 
     async def descargar_demanda(self, valor: str) -> bytes | None:
-        """POST docu.php in-page; bytes are read in chunks. ``None`` when not a PDF."""
+        """POST docu.php in-page; bytes are read in chunks. ``None`` when not a PDF.
+
+        The backfill reads PDFs on a fresh page (S3.2), so it first stands on the PJUD page:
+        a fetch from about:blank would be cross-origin.
+        """
+        await self._open_form()
         await self._limiter("document")
         await self._pause()
         res = await self._page.evaluate(_FETCH_PDF_JS, {"url": PUBLICO_DOCU_URL, "valor": valor})
