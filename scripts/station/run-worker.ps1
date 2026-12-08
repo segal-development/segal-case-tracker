@@ -139,5 +139,12 @@ Log "starting worker"
 & "$root\.venv\Scripts\python.exe" -m app.workers.sync_scheduler *>> $log
 $code = $LASTEXITCODE
 Log "worker exited with code $code"
+if ($code -eq 3) {
+  # Remote restart requested (S7): start this launcher again right here, so the restart never
+  # depends on the Task Scheduler's restart settings, and it also pulls the latest code.
+  Log "remote restart requested: relaunching (with self-update)"
+  & powershell -NoProfile -ExecutionPolicy Bypass -File C:\segal\run-worker.ps1
+  exit $LASTEXITCODE
+}
 if ($code -ne 0) { Notify ("El worker termino con error (codigo " + $code + "); Windows lo reinicia en 1 minuto.") }
 exit $code
