@@ -13,6 +13,8 @@ Usage:
 
 import asyncio
 import logging
+import os
+import sys
 import time as _time
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -712,20 +714,68 @@ async def _publico_busquedas_job() -> None:
 PUBLICO_BUSQUEDAS_INTERVALO_MIN = 5
 
 
-async def _maybe_reiniciar_estacion(db: Session) -> None:
-    """Apply a pending admin "soft reset" request (SAFE-FAIL; station process only).
+#: Exit code of the worker after an applied remote restart. Non-zero, so the station's
+#: launcher (scripts/station/run-worker.ps1) reports it and the scheduled task restarts it.
+ESTACION_REINICIO_EXIT_CODE = 3
 
-    Called only between lawyer units / at cycle start, never inside a unit. The VM worker
-    (PJUD_SCRAPING_ENABLED=false) never acts on it.
+#: How often the remote-restart check runs, as its own job (estacion-resiliencia S7).
+ESTACION_REINICIO_INTERVALO_MIN = 1
+
+
+def _salir_para_reiniciar() -> None:
+    """End the whole worker process with ``ESTACION_REINICIO_EXIT_CODE``.
+
+    ``sys.exit`` would only raise SystemExit inside the APScheduler job (the executor
+    swallows it), so the logs are flushed and the process ends with ``os._exit``.
+    """
+    logger.warning(
+        "Estacion reinicio: saliendo del proceso (codigo %d) para que la tarea lo reinicie",
+        ESTACION_REINICIO_EXIT_CODE,
+    )
+    for handler in list(logging.getLogger().handlers) + list(logger.handlers):
+        try:
+            handler.flush()
+        except Exception:  # noqa: BLE001 — flushing is best effort before the exit
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(ESTACION_REINICIO_EXIT_CODE)
+
+
+async def _maybe_reiniciar_estacion(db: Session) -> None:
+    """Apply a pending admin restart request (SAFE-FAIL; station process only).
+
+    Runs from its own 1-minute job (``_estacion_reinicio_job``), never from the sync
+    cycle, so a hung cycle cannot block it. ``aplicar_si_pendiente`` resets the
+    in-memory state and COMMITS ``estacion_reinicio_hecho_at``; only when it reports
+    ``reiniciado`` does the process exit, so the request is consumed exactly once.
+    The VM worker (PJUD_SCRAPING_ENABLED=false) never acts on it.
     """
     if not settings.PJUD_SCRAPING_ENABLED:
         return
     try:
         from app.services import estacion_reinicio
 
-        await estacion_reinicio.aplicar_si_pendiente(db, _PROCESS_STARTED_AT, _wall_now())
+        resultado = await estacion_reinicio.aplicar_si_pendiente(
+            db, _PROCESS_STARTED_AT, _wall_now()
+        )
     except Exception:
         logger.exception("Estacion reinicio hook failed (non-fatal)")
+        return
+    if resultado == "reiniciado":
+        _salir_para_reiniciar()
+
+
+async def _estacion_reinicio_job() -> None:
+    """APScheduler entry point (every minute, station only): its own short-lived session."""
+    db = SessionLocal()
+    try:
+        await _maybe_reiniciar_estacion(db)
+    finally:
+        db.close()
 
 
 # Max age before considering data stale (in hours)
@@ -1480,7 +1530,119 @@ async def sync_lawyer_cases(
 
     finally:
         if 'scraper' in locals():
-            await scraper.close()
+            # Bounded: a browser that never closes must not re-hang a unit the
+            # time limit (S6) just cancelled. Other close errors propagate as before.
+            try:
+                await asyncio.wait_for(
+                    scraper.close(), timeout=_SCRAPER_CLOSE_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                logger.warning(
+                    "Scraper close did not finish in %s s for lawyer %s %s (continues)",
+                    _SCRAPER_CLOSE_TIMEOUT_SECONDS, lawyer_id, competencia,
+                )
+
+
+#: Upper bound on closing a unit's browser (see ``sync_lawyer_cases``'s finally).
+_SCRAPER_CLOSE_TIMEOUT_SECONDS = 60.0
+
+#: Key set on the failure dict of a unit cut by ``SYNC_LAWYER_MAX_MINUTES``.
+SYNC_TIMEOUT_KEY = "timed_out"
+
+#: Reason written to sync_history when a unit runs out of time (S6).
+SYNC_TIMEOUT_REASON = "tiempo máximo excedido"
+
+
+def _record_unit_timeout(
+    db: Session, lawyer_id: int, competencia: str, unit_started_at: datetime, message: str
+) -> None:
+    """Leave the cut unit as ``failed`` in sync_history. SAFE-FAIL: never raises.
+
+    The row the unit already committed (``sync_cases`` writes one before the detail
+    phase) is marked failed, so the latest run of the lawyer tells the truth; with no
+    such row a new one is written.
+    """
+    try:
+        db.rollback()  # drop whatever the cancelled unit left half-done
+        record = (
+            db.query(SyncHistory)
+            .filter(
+                SyncHistory.lawyer_id == lawyer_id,
+                SyncHistory.competencia == competencia,
+                SyncHistory.started_at >= unit_started_at,
+            )
+            .order_by(SyncHistory.started_at.desc(), SyncHistory.id.desc())
+            .first()
+        )
+        if record is None:
+            record = SyncHistory(
+                lawyer_id=lawyer_id,
+                competencia=competencia,
+                started_at=unit_started_at,
+                triggered_by="scheduled",
+            )
+            record.cases_found = 0  # type: ignore[assignment]  # never unset on failure
+            db.add(record)
+        record.complete(status="failed", error=message[:1024])
+        db.commit()
+    except Exception:
+        logger.exception("Could not record the timed-out sync of lawyer %s (non-fatal)", lawyer_id)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            logger.exception("Rollback after the timed-out sync record failed")
+
+
+async def _sync_lawyer_cases_with_limit(
+    lawyer_id: int, competencia: str, db: Session
+) -> dict:
+    """``sync_lawyer_cases`` with the hard per-unit limit ``SYNC_LAWYER_MAX_MINUTES`` (S6).
+
+    On timeout the unit is cancelled (its own ``finally`` closes the browser), a
+    ``failed`` sync_history row is written and a failure dict with
+    ``SYNC_TIMEOUT_KEY`` is returned so the cycle goes on with the next lawyer.
+    """
+    minutes = settings.SYNC_LAWYER_MAX_MINUTES
+    unit_started_at = datetime.utcnow()
+    limit = asyncio.timeout(minutes * 60)
+    try:
+        async with limit:
+            return await sync_lawyer_cases(lawyer_id, competencia, db)
+    except TimeoutError:
+        if not limit.expired():
+            raise  # a TimeoutError of the unit itself, not the limit
+    message = (
+        f"{SYNC_TIMEOUT_REASON} ({minutes:g} min): el sync de {competencia} "
+        f"del abogado {lawyer_id} se canceló"
+    )
+    logger.error("Lawyer %s %s: %s", lawyer_id, competencia, message)
+    _record_unit_timeout(db, lawyer_id, competencia, unit_started_at, message)
+    return {"success": False, "error": message, SYNC_TIMEOUT_KEY: True}
+
+
+def _notify_lawyer_timeout(lawyer_id: int, competencia: str) -> None:
+    """Telegram alert for a unit cut by the time limit. SAFE-FAIL."""
+    try:
+        from app.services import telegram_notifier
+
+        telegram_notifier.send_telegram(
+            f"El sync del abogado {lawyer_id} ({competencia}) superó el tiempo máximo de "
+            f"{settings.SYNC_LAWYER_MAX_MINUTES:g} min: se canceló y el ciclo sigue con el "
+            "siguiente abogado."
+        )
+    except Exception:
+        logger.exception("Lawyer timeout notification failed (non-fatal)")
+
+
+async def _notify_lawyer_timeout_best_effort(lawyer_id: int, competencia: str) -> None:
+    """Run ``_notify_lawyer_timeout`` off the event loop, bounded in time."""
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(_notify_lawyer_timeout, lawyer_id, competencia),
+            timeout=_NOTIFY_TIMEOUT_SECONDS,
+        )
+    except Exception:  # includes the timeout; the thread finishes on its own
+        logger.warning("Lawyer timeout notification did not complete in time (non-fatal)")
 
 
 def _fresh_skip_detail(
@@ -1629,8 +1791,8 @@ async def _run_sync_cycle(timer: CycleTimer):
         # Only lawyer IDs are needed downstream — sync_lawyer_cases re-resolves the
         # Lawyer row from whatever session it is handed. Ordered by staleness so
         # a cycle interrupted by a worker restart resumes with whoever waited most.
-        # Remote soft reset at cycle start: nothing is mid-case here.
-        await _maybe_reiniciar_estacion(setup_db)
+        # The remote restart check is NOT here: it is its own 1-minute job
+        # (_estacion_reinicio_job, estacion-resiliencia S7), so a hung cycle cannot block it.
 
         lawyer_ids = _active_lawyer_ids_by_staleness(setup_db)
         logger.info("Sync order (oldest successful sync first): %s", lawyer_ids)
@@ -1694,6 +1856,8 @@ async def _run_sync_cycle(timer: CycleTimer):
     reject_trip = settings.SYNC_AUTH_REJECT_TRIP
     consecutive_rejections: list[int] = []
     tripped = False
+    # S6: at most one Telegram alert per cycle for units cut by the time limit.
+    timeout_alerted = False
 
     for lawyer_id in lawyer_ids:
         if tripped:
@@ -1732,7 +1896,11 @@ async def _run_sync_cycle(timer: CycleTimer):
                     )
                     continue
 
-                result = await sync_lawyer_cases(lawyer_id, competencia, work_db)
+                result = await _sync_lawyer_cases_with_limit(lawyer_id, competencia, work_db)
+
+                if result.get(SYNC_TIMEOUT_KEY) and not timeout_alerted:
+                    timeout_alerted = True
+                    await _notify_lawyer_timeout_best_effort(lawyer_id, competencia)
 
                 if result.get("skipped"):
                     results["skipped"] += 1
@@ -1763,8 +1931,6 @@ async def _run_sync_cycle(timer: CycleTimer):
                 await _atender_rechazo_pjud(work_db)
                 # Sysgal incorporation: after the unit's batch ended, never inside it.
                 await _maybe_run_sysgal_incorporacion(work_db)
-                # Remote soft reset: the unit's batch is over (also on `continue`), never mid-case.
-                await _maybe_reiniciar_estacion(work_db)
                 work_db.close()
 
             if len(consecutive_rejections) >= reject_trip:
@@ -1841,6 +2007,20 @@ def start_scheduler():
         logger.warning("Scheduler is already running")
         return
     
+    # S7 (estacion-resiliencia): the remote restart check is its own 1-minute job, never
+    # inside the sync cycle, so a hung cycle can no longer block it.
+    if settings.PJUD_SCRAPING_ENABLED:
+        scheduler.add_job(
+            _estacion_reinicio_job,
+            trigger=IntervalTrigger(minutes=ESTACION_REINICIO_INTERVALO_MIN),
+            id="estacion_reinicio",
+            name="Remote station restart check",
+            replace_existing=True,
+            misfire_grace_time=ESTACION_REINICIO_INTERVALO_MIN * 60,
+            coalesce=True,
+            max_instances=1,
+        )
+
     # S13 (registered first: the main sync job stays the last add_job call):
     # S13: pick up on-request public searches every 5 minutes, independently of the lawyer
     # units. Only the station (PJUD_SCRAPING_ENABLED) ever opens a PJUD browser.

@@ -17,7 +17,7 @@ What happened on 04/12/2026: the PJUD started rejecting the 5G connection ("La U
 
 ## Tasks
 
-- [ ] **T5** — S6 + S7: per-lawyer time limit, independent restart check. Scheduler + tests.
+- [x] **T5** — S6 + S7: per-lawyer time limit, independent restart check. Scheduler + tests.
 
 - [x] **T1** — S1 + S2: block detection, global pause (`pjud_bloqueo_hasta` goal), Telegram alert, the search skips when tracking is unhealthy. Backend + scraper + scheduler + tests.
 - [x] **T2** — S3.1 + S3.2 + S3.3: pacing defaults, modal-only during the search with PDF in the backfill, single search with fallback. Service + scraper + tests.
@@ -33,3 +33,8 @@ What happened on 04/12/2026: the PJUD started rejecting the 5G connection ("La U
 - **L5 (04/12):** recommendation pending Marcelo's decision. A second SIM or modem only for the public search, so a block never touches tracking.
 - **L6 (07/12):** T2 built. Not verified live: whether PJUD accepts corte "Todos" with the "Todos" tribunal option, and how long the docu token lives. The truncation heuristic treats a count that is a multiple of 100, or rows from a single tribunal, as refused, and then falls back to the per-tribunal loop. The single search only applies to searches over all tribunals.
 - **L7 (08/12):** tracking hung from 06:37 to 18:46. Lawyer 16's sync hung right after "Re-auth succeeded", while the other jobs kept running. The remote restart requested at 17:58 was never taken, because its check lives inside the stuck cycle. Marcelo unblocked it from home with instalar-desde-mac.sh.
+- **L8 (08/12):** T5 built.
+  - **S6:** each unit runs under `asyncio.timeout`. The cancelled unit's own `finally` closes the browser, and that close is now capped at 60 s. The unit's sync_history row is marked `failed` with "tiempo máximo excedido", or a new row is written if there is none.
+  - **S7:** the check is the `estacion_reinicio` job (every minute, station only). `aplicar_si_pendiente` is unchanged: it still does the soft reset and commits `hecho_at`. When it returns `reiniciado`, the worker flushes its logs and ends with `os._exit(3)`. `sys.exit` would only end the job, not the process.
+  - **In-cycle calls removed:** the cycle no longer runs the restart check. If it kept running it, the cycle could mark a request done without exiting, and the job would then find nothing to do.
+  - **Not covered:** a hang that blocks the event loop itself (synchronous code) also stops this job.

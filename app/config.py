@@ -457,6 +457,11 @@ class Settings(BaseSettings):
     SYNC_AUTH_REJECT_TRIP: int = 3
     SYNC_AUTH_BLOCK_COOLDOWN_MINUTES: int = 90
 
+    # Hard time limit for ONE lawyer+competencia sync unit (minutes). When it runs
+    # out the unit is cancelled, its browser closed, a failed sync_history row is
+    # written and the cycle goes on with the next lawyer (estacion-resiliencia S6).
+    SYNC_LAWYER_MAX_MINUTES: float = 45
+
     # Presentación worker (Slice 2a — scaffolding). Master gate defaults OFF:
     # while False the station-side worker only logs queue depth and claims/
     # processes NOTHING (the OJV/PJUD automation lands in Slice 2b).
