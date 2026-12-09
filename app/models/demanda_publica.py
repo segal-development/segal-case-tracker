@@ -22,6 +22,14 @@ from sqlalchemy import (
 
 from app.core.database import Base
 
+# S28 confirmation states. ``por_confirmar``: listed (ROL, tribunal, fecha, carátula), modal not opened
+# yet. ``confirmada_sin_abogado``: the modal showed no defendant lawyer (every row stored before S28).
+# ``con_abogado``: the modal showed one; kept as reviewed but never listed, exported or counted.
+POR_CONFIRMAR = "por_confirmar"
+CONFIRMADA = "confirmada_sin_abogado"
+CON_ABOGADO = "con_abogado"
+ESTADOS_CONFIRMACION = (POR_CONFIRMAR, CONFIRMADA, CON_ABOGADO)
+
 
 class DemandaPublica(Base):
     __tablename__ = "pjud_demandas_publicas"
@@ -51,3 +59,9 @@ class DemandaPublica(Base):
     # S27: storage key of the demand PDF. NULL = not stored yet (the backfill retries it once);
     # "" = PJUD no longer returns the causa or its PDF stayed unreadable: never retried.
     pdf_storage_key = Column(Text, nullable=True)
+    # S28 (see the constants above). "No disponible" is not a state: a ``por_confirmar`` row that PJUD no
+    # longer returns keeps its state and gets the done markers ``partes_rut`` [] + ``pdf_storage_key`` "",
+    # so the confirmation queue never retries it.
+    estado_confirmacion = Column(
+        String(32), nullable=False, default=CONFIRMADA, server_default=CONFIRMADA, index=True
+    )

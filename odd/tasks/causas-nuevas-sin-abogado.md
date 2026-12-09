@@ -139,7 +139,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 ## Tasks
 
-- [ ] **T28a** — S28.1, S28.2, S28.3 (backend fields), S28.5: backend two-phase search, confirmation queue with priorities, pace fix. Migration, service, API, tests.
+- [x] **T28a** — S28.1, S28.2, S28.3 (backend fields), S28.5: backend two-phase search, confirmation queue with priorities, pace fix. Migration, service, API, tests.
 - [ ] **T28b** — S28.3 (screen), S28.4: front state labels, filter, counts, priority fields, Excel column.
 
 - [x] **T27** — S27: migration (PDF storage key), inline PDF read + upload, /pdf serves the stored PDF, export link only when stored, backfill re-open + PDF, tests.
@@ -295,3 +295,38 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 - **L22 (02/12, Marcelo):** "hay que cambiar un poco el excel de descarga por estos: Rut Demandado, Nombre Demandado, Rut Demandante, Nombre Demandante, URL PDF, Monto, Rol, tribunal, fecha". Choices: RUT stored for Excel only, enabled when Carla confirms; PDF link without storing the PDF, test first ("Es que no hay otra manera de no guardar esos PDFs pero si obtener los links? Si es solo para la descarga"); complete old causas slowly.
 - **L21 (01/12 17:00, Marcelo):** about search #4, paused by hand until 02/12 11:38, the page said "En curso". Agreed ("Dale") to show it as paused.
 - **L4 (screenshots):** `~/segal-diag/capturas/pjud_pub_1.png` (search form: Desde/Hasta, Competencia Civil, Tribunal, Corte Todos) and `pjud_pub_2.png` (results Rol/Fecha/Caratulado/Tribunal with a lupa; a reCAPTCHA badge is visible).
+- **L27 (09/12, T28a built; backend only, not deployed):**
+  - **Migration 102:** `pjud_demandas_publicas.estado_confirmacion` (`por_confirmar` | `confirmada_sin_abogado` | `con_abogado`, NOT NULL, server default `confirmada_sin_abogado`, so every existing row becomes confirmed) and `pjud_busquedas.prioridad_tribunales` / `prioridad_demandantes` (JSON, nullable).
+  - **Markers, one meaning each:** "no disponible" is not a state. A `por_confirmar` row that PJUD no longer returns keeps its state and gets the existing done markers `partes_rut` [] + `pdf_storage_key` "", so the queue never retries it. On a confirmed row, "" still means "PDF unreadable after its one retry".
+  - **One queue:** `confirmar_pendientes` replaces the S24.4/S27.4 backfill. Its work is every `por_confirmar` row plus every confirmed row lacking RUTs or a stored PDF. `completar_pendientes`, `hay_pendientes_backfill` and `backfill_con_presupuesto` remain as aliases.
+  - **Queue order:** priority matches first, then newest fecha de ingreso, then tribunal. A priority match means the causa is linked to a search that lists its tribunal, or the carátula contains a demandante text. Before opening a causa, its tribunal is searched from the causa's day back to the oldest queued causa of that tribunal within 30 days. That answer is reused for at most 20 min.
+  - **Confirmation results:**
+    - sin abogado → `confirmada_sin_abogado`, then the PDF is read at once. If unreadable, it stays NULL and the queue retries it once.
+    - With a lawyer → `con_abogado`. Litigante names are kept; RUTs and the PDF are not.
+  - **Counts:**
+    - `encontradas` = linked causas that are not `con_abogado`.
+    - `guardadas` = candidates stored by the search, including ones later found `con_abogado`.
+    - `nuevas` and `sin_revisar` never count `con_abogado`.
+  - **S14.3 re-check:** a confirmed causa reviewed more than 7 days ago goes back to `por_confirmar` when a listing sees it again. If PJUD no longer returns it, it keeps `confirmada_sin_abogado`.
+  - **Daily modal cap (S25):** it now stops only the confirmation. The listing opens no modals, so a search is never paused until midnight anymore.
+  - **Pace bound:** listing is bound by `PUBLICO_PAUSA_TRIBUNAL_S` (60 s ± 25 %), about 50 searches/hour. A month × 230 tribunals per-tribunal listing takes about 4.5 h, not the 3 h estimated in S28.1. When the single "Todos" search is accepted, the listing costs 1 action.
+  - **Excel names of a candidate:** they come from its listing carátula ("DTE/DDO", cut at ~25 chars by PJUD) until it is confirmed. Its RUT columns stay empty.
+  - **API:**
+    - `estado_confirmacion` is added to list items, detail and export items.
+    - list and export accept the filter `estado_confirmacion=todas|confirmadas|por_confirmar`.
+    - Detail of a `con_abogado` causa → 404 "Link no válido.".
+    - The busqueda object gains `confirmadas`, `por_confirmar`, `con_abogado`, `prioridad_tribunales` and `prioridad_demandantes`.
+    - `PATCH /{token}/busquedas/{id}/prioridad`: a field left out is kept, `[]` clears it, 404 "Búsqueda no encontrada.". It is allow-listed for procuradores.
+  - **Edge not migrated:** a row stored before S28 whose later re-check found a lawyer (`pjud_causas_revisadas.tiene_abogado` true) stays `confirmada_sin_abogado` in the DB. It is never linked again.
+- **L28 (09/12, S28.5 analysis, offline):**
+  - **Hypotheses checked against the code:**
+    - **Skipped while a lawyer sync runs?** No. The search runs as its own 5-min job on the same event loop. The only tracking gate is `seguimiento_fallando`: the last 3 sync rows of 6 h all `failed`.
+    - **`max_instances` dropping runs?** No effect. A fire that lands during a run is skipped, and the next fire follows the end of the run within 5 min.
+    - **Browser restarted per run?** Yes, once per run. That costs one page load, not actions.
+    - **A run doing a couple of actions and stopping?** Refuted. A fake-clock simulation of the real job with healthy PJUD answers reaches 90 actions/hour.
+  - **Reproduced with fakes + fake clock:** a "todos" search answered by ONE single search (S3.3, ~690 C rows), with each detalle token living ~30 min (L7) and a modal + inline PDF taking ~50 s per causa. The one-phase run outlived the answer: after ~30 min every modal waited 60 s and failed. Those failures were too slow to ever reach the hourly budget (~45 failed actions/hour), so the run kept working the dead answer for ~14 h with zero useful actions.
+  - **Fix:** S28 removes this structurally. The listing saves candidates and opens no modals. The confirmation searches each tribunal right before its modals and reuses an answer for at most 20 min. One run also continues from the listing into the confirmation in the same browser, re-checking tracking health first.
+  - **Not verified:**
+    - That this was search #5's actual cause: station logs were not read.
+    - How PJUD answers an expired detalle token.
+    - A possible additional factor: on 09/12, 11/15 overnight syncs were cut by the 45-min limit (estacion-resiliencia L9), which trips `seguimiento_fallando` and skips the search entirely.

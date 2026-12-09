@@ -40,6 +40,10 @@ class BusquedaPublica(Base):
     tribunales_fallidos = Column(Integer, nullable=False, default=0, server_default="0")
     # S21: brake. While in the future the station skips this search.
     pausa_hasta = Column(DateTime, nullable=True)
+    # S28.3: confirmation priority. PJUD tribunal values, and demandante texts matched case-insensitively
+    # on the carátula of the causas linked to this search. NULL / [] = no priority.
+    prioridad_tribunales = Column(JSON, nullable=True)
+    prioridad_demandantes = Column(JSON, nullable=True)
 
 
 class BusquedaPublicaDemanda(Base):

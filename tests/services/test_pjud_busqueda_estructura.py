@@ -5,7 +5,7 @@ import pytest
 
 from app.models.demanda_publica import DemandaPublica
 from app.services import pjud_busqueda_fecha as svc
-from tests.services.test_pjud_busqueda_fecha import D, H, HOY, FakeDriver, _busq, _text, almacen_en_memoria  # noqa: F401
+from tests.services.test_pjud_busqueda_fecha import D, H, HOY, FakeDriver, _busq, _proc, _text, almacen_en_memoria  # noqa: F401
 
 FIX = Path(__file__).resolve().parents[1] / "fixtures" / "pjud_publico"
 
@@ -15,7 +15,7 @@ async def test_stores_procedimiento_materia_codigo_petitorio_and_clean_text(db, 
     texto = (FIX / "demanda_texto_completo.txt").read_text(encoding="utf-8")
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: texto)
     b = _busq(db)
-    await svc.procesar_busqueda(db, FakeDriver(), b, hoy=HOY)
+    await _proc(db, FakeDriver(), b)  # S28: listing + confirmation
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()  # S27.1: PDF read at save
     assert d.procedimiento == "Ejecutivo Obligación de Dar"
     assert d.materia == "Cobro de pagaré"
@@ -29,7 +29,7 @@ async def test_stores_procedimiento_materia_codigo_petitorio_and_clean_text(db, 
 async def test_without_text_the_structured_fields_are_empty(db, monkeypatch):
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "")
     b = _busq(db)
-    await svc.procesar_busqueda(db, FakeDriver(), b, hoy=HOY)
+    await _proc(db, FakeDriver(), b)  # S28: listing + confirmation
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     # S27.1: the PDF is read at save; a PDF with no text gives "" (read, empty) and is still stored
     assert d.pdf_storage_key == f"demandas-publicas/{d.id}.pdf"

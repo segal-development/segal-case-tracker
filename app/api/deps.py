@@ -473,6 +473,7 @@ PROCURADOR_ALLOWED = frozenset(
         ("POST", "/publico/demandas/{token}/busquedas"),
         ("GET", "/publico/demandas/{token}/busquedas"),
         ("GET", "/publico/demandas/{token}/busquedas/actual"),
+        ("PATCH", "/publico/demandas/{token}/busquedas/{busqueda_id}/prioridad"),
         ("GET", "/publico/demandas/{token}/export"),
         ("GET", "/publico/demandas/{token}/pdf/{demanda_id}"),
     }

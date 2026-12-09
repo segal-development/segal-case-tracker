@@ -68,6 +68,7 @@ def test_item_fields_and_texto_included(client, db, link):
         # S24 columns: empty/None when nothing was captured
         "rut_demandado": "", "nombre_demandado": "", "rut_demandante": "", "nombre_demandante": "",
         "url_pdf": None, "monto": None,
+        "estado_confirmacion": "confirmada_sin_abogado",  # S28.4
     }
 
 

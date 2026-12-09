@@ -616,7 +616,13 @@ def _catalogo_due(db: Session) -> bool:
 
 
 async def _run_publico_busqueda(db: Session) -> dict:
-    """One FRESH logged-out browser session: refresh the catalogue if due, then work the queue."""
+    """One FRESH logged-out browser session: catalogue if due, then the listing, then the confirmation.
+
+    S28.5: the run keeps working until the hour's budget or the work is exhausted. The listing of the
+    active search goes first (S28.1); in the same browser session, once no search has runnable
+    listing work (listed, or paused by its brake), the confirmation queue (S28.2) runs inside the
+    remaining budget, re-checking first that tracking is healthy (estacion-resiliencia S2).
+    """
     from app.scrapper.pjud.civil import CivilScraper
     from app.scrapper.pjud.publico_fecha import PublicoFechaDriver
     from app.services import pjud_busqueda_fecha as svc
@@ -636,13 +642,18 @@ async def _run_publico_busqueda(db: Session) -> dict:
                 _catalogo_fallo_at = datetime.utcnow()
                 logger.exception("Publico fecha: tribunal catalogue refresh failed (non-fatal)")
         busqueda = svc.siguiente_busqueda(db)
-        if busqueda is not None and svc.presupuesto_restante(db, svc._chile_today()) > 0:
-            stats.update(await svc.procesar_busqueda(db, driver, busqueda))
+        if busqueda is not None:
+            # S28.1: the listing opens no modal, so the daily modal cap does not apply to it.
+            listado = await svc.procesar_busqueda(db, driver, busqueda)
+            stats.update(listado)
             stats["busqueda_id"] = busqueda.id
-        elif busqueda is None and svc.hay_pendientes_backfill(db):
-            # S24.4 + S27.4: the active search has no work this cycle, so complete saved causas
-            # (RUTs, stored PDF) inside the same hourly/daily budgets.
-            stats["backfill"] = await svc.completar_pendientes(db, driver)
+            if listado.get("tope_hora"):
+                return stats
+        if svc.siguiente_busqueda(db) is None and svc.confirmacion_con_presupuesto(db, svc._chile_today()):
+            if svc.seguimiento_fallando(db):
+                logger.info("Publico fecha: confirmación omitida, el seguimiento está fallando")
+                return stats
+            stats["confirmacion"] = await svc.confirmar_pendientes(db, driver)
         return stats
     finally:
         try:
@@ -652,11 +663,12 @@ async def _run_publico_busqueda(db: Session) -> dict:
 
 
 async def _procesar_busquedas_publicas(db: Session) -> None:
-    """Station loop hook: work the on-request public date searches (S8-S12).
+    """Station loop hook: work the on-request public date searches (S8-S12, S28).
 
     Master switch ``PUBLICO_FECHA_ENABLED``; also needs ``PJUD_SCRAPING_ENABLED``, an allowed
     egress and to be outside the 03:30-04:30 restart window. Runs only when there is something
-    to do (stale catalogue, or a pending search with daily budget left). SAFE-FAIL.
+    to do (stale catalogue, a search with listing work, or confirmation work with budget left)
+    and never while tracking is failing. SAFE-FAIL.
     """
     global _publico_busy
     if not settings.PUBLICO_FECHA_ENABLED or not settings.PJUD_SCRAPING_ENABLED:
@@ -673,13 +685,9 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
     try:
         from app.services import pjud_busqueda_fecha as svc
 
-        pendiente = svc.siguiente_busqueda(db) is not None and svc.presupuesto_restante(db, now.date()) > 0
-        backfill = (
-            not pendiente
-            and svc.siguiente_busqueda(db) is None
-            and svc.backfill_con_presupuesto(db, now.date())
-        )
-        if not pendiente and not backfill and not _catalogo_due(db):
+        listado = svc.siguiente_busqueda(db) is not None
+        confirmacion = not listado and svc.confirmacion_con_presupuesto(db, now.date())
+        if not listado and not confirmacion and not _catalogo_due(db):
             return
         if svc.seguimiento_fallando(db):
             logger.info("Publico fecha skipped: el seguimiento está fallando (últimos 3 syncs failed)")

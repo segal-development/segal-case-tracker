@@ -35,8 +35,22 @@ def _busq(db, tribunales=("259",), desde=D, hasta=H):
     return b
 
 
-async def _proc(db, drv, b, **kw):
+async def _listar(db, drv, b, **kw):
+    """S28.1 listing phase only."""
     return await svc.procesar_busqueda(db, drv, b, hoy=HOY, **kw)
+
+
+async def _proc(db, drv, b, **kw):
+    """S28: the listing, then the confirmation queue, as one station run does."""
+    r = await svc.procesar_busqueda(db, drv, b, hoy=HOY, **kw)
+    existentes = {v for (v,) in db.query(TribunalPublico.value)}
+    for v, n in drv.tribunales:
+        if v not in existentes:
+            db.add(TribunalPublico(value=v, nombre=n, actualizado_at=datetime.utcnow()))
+    db.commit()
+    c = await svc.confirmar_pendientes(db, drv, hoy=HOY, ahora=kw.get("ahora"))
+    db.refresh(b)
+    return {**r, "tope": bool(c.get("tope")), "confirmacion": c}
 
 
 # --- S3.1 pacing -----------------------------------------------------------------------------------
@@ -132,7 +146,7 @@ async def test_search_spends_one_action_per_search_modal_and_pdf(db, monkeypatch
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 1000)
     drv = FakeDriver()
     await _proc(db, drv, _busq(db), ahora=AHORA)
-    assert svc.acciones_usadas_hora(db, AHORA) == 1 + len(drv.modales_abiertos) + len(drv.pdfs)
+    assert svc.acciones_usadas_hora(db, AHORA) == len(drv.busquedas) + len(drv.modales_abiertos) + len(drv.pdfs)
 
 
 @pytest.mark.asyncio
@@ -201,6 +215,13 @@ class Unica(FakeDriver):
         self.filas_todos = filas
         self.todos: list[tuple] = []
 
+    async def buscar(self, corte, tribunal, desde, hasta):
+        """Per-tribunal answers carry that tribunal's catalogue name (as PJUD does)."""
+        from dataclasses import replace
+
+        nombre = dict(CATALOGO).get(tribunal, TRIB)
+        return [replace(r, tribunal=nombre) for r in await super().buscar(corte, tribunal, desde, hasta)]
+
     async def buscar_todos(self, desde, hasta):
         self.todos.append((desde, hasta))
         if self.refuse is not None:
@@ -222,6 +243,13 @@ def _por_tribunal(db):
     return sorted((d.rol, d.tribunal) for d in db.query(DemandaPublica))
 
 
+def _confirmadas(db):
+    """S28.2: causas confirmed sin abogado (``con_abogado`` ones stay in the DB, never shown)."""
+    return sorted(
+        (d.rol, d.tribunal) for d in db.query(DemandaPublica).filter_by(estado_confirmacion="confirmada_sin_abogado")
+    )
+
+
 def _unica_registrada(db, b):
     from app.models.busqueda_fecha_run import BusquedaFechaRun
 
@@ -237,18 +265,22 @@ async def test_single_search_reviews_every_tribunal_and_saves_c_causas_with_thei
 
     b = _todos(db)
     drv = Unica()
-    r = await _proc(db, drv, b)
-    assert drv.todos == [(D, H)] and drv.busquedas == [] and len(drv.pdfs) == 4  # S27.1: one PDF per causa
-    assert _por_tribunal(db) == sorted(
-        [("C-1002-2026", TRIB), ("C-1003-2026", TRIB), ("C-1002-2026", TRIB2), ("C-1003-2026", TRIB2)]
-    )
-    assert "E-967-2026" not in drv.modales_abiertos and "V-77-2026" not in drv.modales_abiertos
+    r = await _listar(db, drv, b)
+    assert drv.todos == [(D, H)] and drv.busquedas == [] and drv.modales_abiertos == []  # S28.1: no modal
     assert (b.estado, b.tribunales_total, b.tribunales_revisados, b.tribunales_fallidos) == ("lista", 3, 3, 0)
-    assert (b.encontradas, b.guardadas) == (4, 4) and b.terminada_at is not None
+    assert (b.encontradas, b.guardadas) == (8, 8) and b.terminada_at is not None
     assert {(t.tribunal_value, t.fecha) for t in db.query(TribunalDiaRevisado)} == {
         (v, date(2026, 11, d)) for v, _ in CATALOGO for d in (24, 25, 26)
     }
     assert r["busqueda_unica"] is True and _unica_registrada(db, b) is True
+    c = await svc.confirmar_pendientes(db, drv, hoy=HOY)  # S28.2: one search per tribunal, then its modals
+    assert [x[1] for x in drv.busquedas] == ["259", "260"] and len(drv.pdfs) == 4
+    assert _confirmadas(db) == sorted(
+        [("C-1002-2026", TRIB), ("C-1003-2026", TRIB), ("C-1002-2026", TRIB2), ("C-1003-2026", TRIB2)]
+    )
+    assert "E-967-2026" not in drv.modales_abiertos and "V-77-2026" not in drv.modales_abiertos
+    db.refresh(b)
+    assert b.encontradas == 4 and c["confirmadas"] == 4 and c["con_abogado"] == 4
 
 
 @pytest.mark.asyncio
@@ -259,7 +291,7 @@ async def test_single_search_reviews_every_tribunal_and_saves_c_causas_with_thei
 async def test_refused_single_search_falls_back_to_the_tribunal_loop_without_loss(db, refuse):
     b = _todos(db)
     drv = Unica(refuse=refuse)
-    r = await _proc(db, drv, b)
+    r = await _listar(db, drv, b)
     assert len(drv.todos) == 1
     assert [x[1] for x in drv.busquedas] == ["259", "260", "261"]
     assert (b.estado, b.tribunales_revisados, b.tribunales_fallidos) == ("lista", 3, 0)
@@ -287,7 +319,7 @@ def _filas(n, tribunales=(TRIB, TRIB2)):
 async def test_suspicious_single_result_is_treated_as_refused(db, filas):
     b = _todos(db)
     drv = Unica(filas=filas)
-    r = await _proc(db, drv, b)
+    r = await _listar(db, drv, b)
     assert len(drv.todos) == 1 and [x[1] for x in drv.busquedas] == ["259", "260", "261"]
     assert r["busqueda_unica"] is False and b.estado == "lista"
 
@@ -305,18 +337,20 @@ async def test_a_refused_single_search_is_not_retried_when_the_search_resumes(db
 
 
 @pytest.mark.asyncio
-async def test_single_search_resumes_with_a_new_single_search_after_the_hourly_pause(db, monkeypatch):
+async def test_single_search_lists_in_one_action_and_the_confirmation_resumes_after_the_hourly_pause(db, monkeypatch):
+    """Was ``..._resumes_with_a_new_single_search...``: S28 the listing costs one action, so it never
+    needs a second single search; the confirmation re-searches each tribunal right before its modals."""
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 3)
     b = _todos(db)
     drv = Unica()
     r = await svc.procesar_busqueda(db, drv, b, hoy=HOY, ahora=AHORA)
-    assert r.get("tope_hora") is True and len(drv.modales_abiertos) == 2
-    assert b.estado == "en_curso" and b.tribunales_revisados == 0 and b.pausa_hasta == datetime(2026, 11, 27, 13, 0)
+    assert "tope_hora" not in r and b.estado == "lista" and len(drv.todos) == 1
+    c = await svc.confirmar_pendientes(db, drv, hoy=HOY, ahora=AHORA)
+    assert c.get("tope_hora") is True and len(drv.modales_abiertos) == 1
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
-    r2 = await svc.procesar_busqueda(db, drv, b, hoy=HOY, ahora=datetime(2026, 11, 27, 13, 0))
-    assert len(drv.todos) == 2 and drv.busquedas == []  # the detalle tokens expire: search again
-    assert b.estado == "lista" and b.tribunales_revisados == 3 and r2["busqueda_unica"] is True
-    assert len(_por_tribunal(db)) == 4
+    await svc.confirmar_pendientes(db, drv, hoy=HOY, ahora=datetime(2026, 11, 27, 13, 0))
+    assert len(drv.todos) == 1 and svc.hay_por_confirmar(db) is False
+    assert len(_confirmadas(db)) == 4
 
 
 @pytest.mark.asyncio
@@ -341,7 +375,7 @@ async def test_pjud_block_on_the_single_search_propagates_and_is_not_a_refusal(d
     b = _todos(db)
     drv = Unica(refuse=PJUDBlockedError("La URL solicitada ha sido rechazada"))
     with pytest.raises(PJUDBlockedError):
-        await _proc(db, drv, b)
+        await _listar(db, drv, b)
     assert drv.busquedas == [] and _unica_registrada(db, b) is None
 
 
@@ -349,7 +383,7 @@ async def test_pjud_block_on_the_single_search_propagates_and_is_not_a_refusal(d
 async def test_specific_tribunals_never_use_the_single_search(db):
     _catalogo(db, *CATALOGO)
     drv = Unica()
-    r = await _proc(db, drv, _busq(db, tribunales=("259", "260")))
+    r = await _listar(db, drv, _busq(db, tribunales=("259", "260")))
     assert drv.todos == [] and [x[1] for x in drv.busquedas] == ["259", "260"]
     assert r["busqueda_unica"] is False
 
@@ -370,14 +404,17 @@ async def test_single_search_skips_days_closed_for_every_tribunal(db):
 
 
 @pytest.mark.asyncio
-async def test_daily_cap_during_the_single_search_pauses_until_midnight_and_resumes(db, monkeypatch):
+async def test_daily_cap_never_stops_the_single_search_and_the_confirmation_resumes_next_day(db, monkeypatch):
+    """Was ``..._daily_cap_during_the_single_search_pauses_until_midnight...``: S28.1 the listing opens
+    no modal; the daily cap stops the confirmation, which goes on the next Chile day."""
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 2, raising=False)
     b = _todos(db)
     drv = Unica()
     r = await svc.procesar_busqueda(db, drv, b, hoy=HOY, ahora=AHORA)
-    assert r["tope"] is True and b.estado == "en_curso" and b.tribunales_revisados == 0
-    assert b.pausa_hasta == datetime(2026, 11, 28, 3, 0)
+    assert r["tope"] is False and b.estado == "lista" and b.pausa_hasta is None
+    c = await svc.confirmar_pendientes(db, drv, hoy=HOY, ahora=AHORA)
+    assert c["tope"] is True and len(drv.modales_abiertos) == 2
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
-    await svc.procesar_busqueda(db, drv, b, hoy=date(2026, 11, 28), ahora=datetime(2026, 11, 28, 3, 0))
-    assert len(drv.todos) == 2 and drv.busquedas == [] and b.estado == "lista"
-    assert len(_por_tribunal(db)) == 4
+    await svc.confirmar_pendientes(db, drv, hoy=date(2026, 11, 28), ahora=datetime(2026, 11, 28, 3, 0))
+    assert len(drv.todos) == 1 and svc.hay_por_confirmar(db) is False
+    assert len(_confirmadas(db)) == 4

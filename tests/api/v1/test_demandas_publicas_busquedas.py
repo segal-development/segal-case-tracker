@@ -74,7 +74,8 @@ def test_create_returns_201_with_the_busqueda_object(client, db, link, catalogo)
     assert r.status_code == 201
     body = r.json()
     assert set(body) == {"id", "desde", "hasta", "tribunales", "estado", "tribunales_total",
-                         "tribunales_revisados", "tribunales_fallidos", "encontradas", "guardadas", "nuevas", "sin_revisar", "creada_at", "iniciada_at", "pausa_hasta", "terminada_at"}
+                         "tribunales_revisados", "tribunales_fallidos", "encontradas", "guardadas", "nuevas", "sin_revisar", "creada_at", "iniciada_at", "pausa_hasta", "terminada_at",
+                         "confirmadas", "por_confirmar", "con_abogado", "prioridad_tribunales", "prioridad_demandantes"}
     assert body["desde"] == "2026-11-01" and body["hasta"] == "2026-11-20"
     assert body["tribunales"] == ["259", "260"]
     assert (body["estado"], body["tribunales_total"], body["tribunales_revisados"]) == ("pendiente", 2, 0)
@@ -250,3 +251,140 @@ def test_paused_en_curso_search_still_blocks_a_new_one(client, db, link, catalog
                            pausa_hasta=datetime(2099, 1, 1)))
     db.commit()
     assert _post(client).status_code == 409
+
+
+# --- S28: confirmation states, counts and priorities ---------------------------------------------
+from app.api.deps import PROCURADOR_ALLOWED  # noqa: E402
+
+PRIORIDAD = "/busquedas/{id}/prioridad"
+
+
+def _estado_dem(db, b, rol, estado, fecha=date(2026, 11, 1), caratulado="A / B"):
+    d = DemandaPublica(rol=rol, tribunal="T", caratulado=caratulado, fecha_ingreso=fecha, litigantes=[],
+                       estado_confirmacion=estado)
+    db.add(d)
+    db.flush()
+    if b is not None:
+        db.add(BusquedaPublicaDemanda(busqueda_id=b.id, demanda_id=d.id))
+    db.commit()
+    return d
+
+
+def _b3(db):
+    b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["259"], estado="lista",
+                        creada_at=datetime(2026, 11, 1))
+    db.add(b)
+    db.commit()
+    _estado_dem(db, b, "C-1-2026", "confirmada_sin_abogado")
+    _estado_dem(db, b, "C-2-2026", "por_confirmar")
+    _estado_dem(db, b, "C-3-2026", "por_confirmar")
+    _estado_dem(db, b, "C-4-2026", "con_abogado")
+    return b
+
+
+def test_busqueda_object_counts_each_confirmation_state(client, db, link):
+    b = _b3(db)
+    for body in (client.get(BASE + TOKEN + "/busquedas/actual").json(),
+                 client.get(BASE + TOKEN + "/busquedas").json()["items"][0]):
+        assert (body["confirmadas"], body["por_confirmar"], body["con_abogado"]) == (1, 2, 1)
+        assert body["sin_revisar"] == 3  # con_abogado never counts
+        assert (body["prioridad_tribunales"], body["prioridad_demandantes"]) == ([], [])
+    assert b.id
+
+
+def test_list_never_shows_con_abogado_and_filters_by_estado_confirmacion(client, db, link):
+    b = _b3(db)
+    todas = client.get(BASE + TOKEN, params={"busqueda_id": b.id}).json()
+    assert sorted(i["rol"] for i in todas["items"]) == ["C-1-2026", "C-2-2026", "C-3-2026"]
+    assert todas["total"] == 3 and todas["conteos"]["todas"] == 3
+    assert {i["rol"]: i["estado_confirmacion"] for i in todas["items"]}["C-2-2026"] == "por_confirmar"
+    conf = client.get(BASE + TOKEN, params={"busqueda_id": b.id, "estado_confirmacion": "confirmadas"}).json()
+    assert [i["rol"] for i in conf["items"]] == ["C-1-2026"] and conf["total"] == 1
+    porc = client.get(BASE + TOKEN, params={"estado_confirmacion": "por_confirmar"}).json()
+    assert sorted(i["rol"] for i in porc["items"]) == ["C-2-2026", "C-3-2026"]
+    assert client.get(BASE + TOKEN, params={"estado_confirmacion": "todas"}).json()["total"] == 3
+    assert client.get(BASE + TOKEN, params={"estado_confirmacion": "con_abogado"}).status_code == 422
+
+
+def test_detail_of_a_con_abogado_causa_is_404(client, db, link):
+    d = _estado_dem(db, None, "C-9-2026", "con_abogado")
+    r = client.get(f"{BASE}{TOKEN}/{d.id}")
+    assert r.status_code == 404 and r.json() == INVALID
+    _headers_ok(r)
+    ok = _estado_dem(db, None, "C-8-2026", "por_confirmar")
+    assert client.get(f"{BASE}{TOKEN}/{ok.id}").json()["estado_confirmacion"] == "por_confirmar"
+
+
+def test_export_carries_estado_never_con_abogado_and_filters(client, db, link):
+    b = _b3(db)
+    items = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id}).json()["items"]
+    assert {i["rol"]: i["estado_confirmacion"] for i in items} == {
+        "C-1-2026": "confirmada_sin_abogado", "C-2-2026": "por_confirmar", "C-3-2026": "por_confirmar"}
+    solo = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id, "estado_confirmacion": "por_confirmar"})
+    assert sorted(i["rol"] for i in solo.json()["items"]) == ["C-2-2026", "C-3-2026"]
+
+
+def test_export_of_a_candidate_takes_the_party_names_from_the_caratula(client, db, link):
+    b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["259"], estado="lista")
+    db.add(b)
+    db.commit()
+    _estado_dem(db, b, "C-1-2026", "por_confirmar", caratulado="BANCO EJEMPLO S.A./PERSONA INVENTADA")
+    item = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id}).json()["items"][0]
+    assert (item["nombre_demandante"], item["nombre_demandado"]) == ("BANCO EJEMPLO S.A.", "PERSONA INVENTADA")
+    assert (item["rut_demandante"], item["rut_demandado"]) == ("", "")
+
+
+def test_create_accepts_priorities_cleaned(client, db, link, catalogo):
+    r = _post(client, prioridad_tribunales=["260", "260"], prioridad_demandantes=["  Banco Ejemplo ", "banco ejemplo", "", "Otro"])
+    assert r.status_code == 201
+    body = r.json()
+    assert body["prioridad_tribunales"] == ["260"] and body["prioridad_demandantes"] == ["Banco Ejemplo", "Otro"]
+    b = db.query(BusquedaPublica).one()
+    assert (b.prioridad_tribunales, b.prioridad_demandantes) == (["260"], ["Banco Ejemplo", "Otro"])
+
+
+def test_create_rejects_an_unknown_priority_tribunal(client, db, link, catalogo):
+    r = _post(client, prioridad_tribunales=["999"])
+    assert r.status_code == 422 and r.json() == {"detail": "Tribunal no válido: 999"}
+    _headers_ok(r)
+    assert db.query(BusquedaPublica).count() == 0
+
+
+def test_patch_priorities_on_a_running_search(client, db, link, catalogo):
+    b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["259"], estado="en_curso",
+                        prioridad_demandantes=["Viejo"])
+    db.add(b)
+    db.commit()
+    url = BASE + TOKEN + PRIORIDAD.format(id=b.id)
+    r = client.patch(url, json={"prioridad_tribunales": ["259"]})
+    assert r.status_code == 200
+    _headers_ok(r)
+    assert r.json()["id"] == b.id and r.json()["prioridad_tribunales"] == ["259"]
+    assert r.json()["prioridad_demandantes"] == ["Viejo"]  # an absent field is left as it was
+    r = client.patch(url, json={"prioridad_demandantes": []})
+    assert r.json()["prioridad_demandantes"] == [] and r.json()["prioridad_tribunales"] == ["259"]
+    db.expire_all()
+    assert (b.prioridad_tribunales, b.prioridad_demandantes) == (["259"], [])
+
+
+def test_patch_priorities_rejects_an_unknown_tribunal_and_changes_nothing(client, db, link, catalogo):
+    b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["259"], estado="lista")
+    db.add(b)
+    db.commit()
+    r = client.patch(BASE + TOKEN + PRIORIDAD.format(id=b.id), json={"prioridad_tribunales": ["259", "x"]})
+    assert r.status_code == 422 and r.json() == {"detail": "Tribunal no válido: x"}
+    db.expire_all()
+    assert b.prioridad_tribunales is None
+
+
+def test_patch_priorities_unknown_search_and_bad_link(client, db, link, catalogo):
+    r = client.patch(BASE + TOKEN + PRIORIDAD.format(id=999), json={"prioridad_tribunales": ["259"]})
+    assert r.status_code == 404 and r.json() == {"detail": "Búsqueda no encontrada."}
+    _headers_ok(r)
+    r = client.patch(BASE + "nope" + PRIORIDAD.format(id=1), json={})
+    assert r.status_code == 404 and r.json() == INVALID
+    _headers_ok(r)
+
+
+def test_patch_priorities_route_is_allow_listed():
+    assert ("PATCH", "/publico/demandas/{token}/busquedas/{busqueda_id}/prioridad") in PROCURADOR_ALLOWED
