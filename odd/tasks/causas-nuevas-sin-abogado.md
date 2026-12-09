@@ -130,7 +130,17 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **S27.4 Complete saved causas.** The station's backfill completes causas that lack RUT/parties or a stored PDF. It re-opens the modal (search of tribunal + day, reused for the run, then the modal) and reads the PDF immediately with the fresh token, inside the hourly budget, only when no search has work. A causa that PJUD no longer returns, or whose PDF is not readable, is marked and never retried.
   - **S27.5** Time for a full day (230 tribunals): about 18–20 h at 90 actions/hour, accepted by Marcelo (L25).
 
+- **S28 — List first, confirm later** (L26). A search has two phases.
+  - **S28.1 Listing phase.** One date-range search per tribunal over the whole range; for the corte "Todos" case try the single search first (T2). Every C causa returned is saved right away as a candidate with ROL, tribunal, fecha de ingreso and carátula (parties parsed from the carátula when possible), state `por_confirmar`. Listing cost is about 230 actions per month-range, so a full month is listed in about 3 hours. The search's progress card counts tribunals listed; the result list and the Excel include `por_confirmar` rows.
+  - **S28.2 Confirmation phase.** In the background, each `por_confirmar` causa is opened (modal) and its PDF read and stored right away (S27). It becomes `confirmada_sin_abogado` (kept) or `con_abogado` (hidden from results and Excel, kept in DB as reviewed). A causa PJUD no longer returns stays `por_confirmar` with a "no disponible" marker and is never retried. The confirmation runs inside the hourly budget (S22/S3.1), after the listing of any active search, and never while tracking is unhealthy (T1 S2).
+  - **S28.3 Priority.** Confirmation order: causas of tribunals or demandantes the user marked as priority on the search (optional fields `prioridad_tribunales`, `prioridad_demandantes` as text match on the carátula), then newest fecha de ingreso first. The user can change priorities on a running search.
+  - **S28.4 Screen.** Each result shows "Confirmada sin abogado" or "Por confirmar". A filter `estado_confirmacion` (todas / confirmadas / por confirmar), counts per state on the card, and the Excel gains a column `Estado` with the same wording. Causas `con_abogado` never appear.
+  - **S28.5 Pace bug.** On 09/12, search #5 advanced at about 10 actions/hour instead of 90. Find the cause and fix it (scheduler gating, overlap with tracking, or pauses). Pace must reach the configured budget when tracking is healthy.
+
 ## Tasks
+
+- [ ] **T28a** — S28.1, S28.2, S28.3 (backend fields), S28.5: backend two-phase search, confirmation queue with priorities, pace fix. Migration, service, API, tests.
+- [ ] **T28b** — S28.3 (screen), S28.4: front state labels, filter, counts, priority fields, Excel column.
 
 - [x] **T27** — S27: migration (PDF storage key), inline PDF read + upload, /pdf serves the stored PDF, export link only when stored, backfill re-open + PDF, tests.
 
