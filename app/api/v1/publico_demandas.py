@@ -8,11 +8,11 @@ import hashlib
 import hmac
 import logging
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -161,20 +161,24 @@ def _chile_today() -> date:
     return datetime.now(ZoneInfo("America/Santiago")).date()
 
 
+# S28.3 priorities: bounded so a request cannot load the station's matching (verifier A1).
+_Prioridad = Annotated[list[Annotated[str, StringConstraints(max_length=200)]], Field(max_length=50)]
+
+
 class BusquedaIn(BaseModel):
     desde: date
     hasta: date
     tribunales: list[str]
     # S28.3: optional confirmation priorities.
-    prioridad_tribunales: list[str] | None = None
-    prioridad_demandantes: list[str] | None = None
+    prioridad_tribunales: _Prioridad | None = None
+    prioridad_demandantes: _Prioridad | None = None
 
 
 class PrioridadIn(BaseModel):
     """S28.3: a field left out keeps its value; ``[]`` clears it."""
 
-    prioridad_tribunales: list[str] | None = None
-    prioridad_demandantes: list[str] | None = None
+    prioridad_tribunales: _Prioridad | None = None
+    prioridad_demandantes: _Prioridad | None = None
 
 
 def _unprocessable(detail: str) -> HTTPException:
@@ -443,7 +447,11 @@ def abrir_pdf(token: str, demanda_id: int, db: Session = Depends(get_db)):
     unknown id → 404 "Link no válido.".
     """
     _validate_token(db, token)
-    clave = db.query(DemandaPublica.pdf_storage_key).filter(DemandaPublica.id == demanda_id).scalar()
+    clave = (
+        db.query(DemandaPublica.pdf_storage_key)
+        .filter(DemandaPublica.id == demanda_id, DemandaPublica.estado_confirmacion != CON_ABOGADO)
+        .scalar()
+    )
     # Only this demand's own PDF: a tampered key must never reach other objects of the bucket.
     if not clave or clave != storage_service.demanda_publica_pdf_key(demanda_id):
         raise _invalid()
@@ -484,7 +492,8 @@ def detalle_demanda(token: str, demanda_id: int, response: Response, db: Session
 @router.post("/demandas/{token}/{demanda_id}/vista", status_code=204)
 def marcar_vista(token: str, demanda_id: int, db: Session = Depends(get_db)):
     _validate_token(db, token)
-    if db.query(DemandaPublica.id).filter(DemandaPublica.id == demanda_id).first() is None:
+    visible = DemandaPublica.estado_confirmacion != CON_ABOGADO  # verifier A4: no existence leak
+    if db.query(DemandaPublica.id).filter(DemandaPublica.id == demanda_id, visible).first() is None:
         raise _invalid()
     # First opener wins: only a NULL ``vista_at`` is written.
     db.query(DemandaPublica).filter(DemandaPublica.id == demanda_id, DemandaPublica.vista_at.is_(None)).update(

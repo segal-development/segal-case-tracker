@@ -196,3 +196,32 @@ def test_pdf_referrer_policy_and_no_validators(client, db):
 def test_existing_detail_route_still_works(client, db):
     d = _dem(db)
     assert client.get(f"{BASE}{TOKEN}/{d.id}").json()["rol"] == "C-1-2026"
+
+
+def test_pdf_and_vista_404_for_a_con_abogado_causa(client, db):
+    """Verifier B1/A4 (S28.2): a causa found with a lawyer leaks nothing, not even its stored PDF."""
+    d = _dem(db)
+    d.estado_confirmacion = "con_abogado"
+    db.commit()
+    r = client.get(f"{BASE}{TOKEN}/pdf/{d.id}")
+    assert r.status_code == 404 and r.json() == INVALID and PDF not in r.content
+    assert client.post(f"{BASE}{TOKEN}/{d.id}/vista").status_code == 404
+
+
+def test_con_abogado_drops_its_personal_data():
+    """Verifier B1 (S28.2, L27): RUTs, text and the PDF key are not kept for a con_abogado causa."""
+    from app.services import pjud_busqueda_fecha as svc
+
+    d = DemandaPublica(rol="C-9-2026", tribunal="T", partes_rut=RUTS, texto_demanda="t",
+                       pdf_storage_key="demandas-publicas/9.pdf", monto=5, pjud_doc_token="tok")
+    svc._descartar_datos_personales(d)
+    assert (d.partes_rut, d.texto_demanda, d.pdf_storage_key, d.monto, d.pjud_doc_token) == ([], None, "", None, None)
+
+
+def test_priority_lists_are_bounded(client, db):
+    """Verifier A1: at most 50 priority entries of up to 200 characters."""
+    b = _con_busqueda(db, _dem(db))
+    r = client.patch(f"{BASE}{TOKEN}/busquedas/{b.id}/prioridad", json={"prioridad_demandantes": ["x"] * 51})
+    assert r.status_code == 422
+    r = client.patch(f"{BASE}{TOKEN}/busquedas/{b.id}/prioridad", json={"prioridad_demandantes": ["x" * 201]})
+    assert r.status_code == 422

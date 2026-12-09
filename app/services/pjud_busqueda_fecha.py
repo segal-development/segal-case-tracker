@@ -984,6 +984,18 @@ async def _confirmar_una(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], d
         await _completar_confirmada(db, driver, ritmo, d, html, resumen, estado)
 
 
+def _descartar_datos_personales(d: DemandaPublica) -> None:
+    """Drop what a con_abogado causa must not keep; ``pdf_storage_key=""`` so it is never fetched again.
+
+    The stored PDF object itself expires with the bucket's 90-day rule; ``/pdf`` refuses it anyway.
+    """
+    d.partes_rut = []
+    d.texto_demanda = None
+    d.monto = None
+    d.pjud_doc_token = None
+    d.pdf_storage_key = ""
+
+
 async def _confirmar_candidata(db, driver, ritmo: _Ritmo, d: DemandaPublica, fila, html: str,
                                resumen: dict, estado: dict) -> None:
     """S28.2: ``con_abogado`` (kept as reviewed, never listed) or ``confirmada_sin_abogado`` + PDF."""
@@ -991,6 +1003,7 @@ async def _confirmar_candidata(db, driver, ritmo: _Ritmo, d: DemandaPublica, fil
     d.litigantes = _litigantes_json(litigantes)
     if not pf.sin_abogado_demandado(litigantes):
         d.estado_confirmacion = CON_ABOGADO
+        _descartar_datos_personales(d)  # L27: a con_abogado causa keeps no RUTs, text nor PDF
         _upsert_revision(db, fila, tiene_abogado=True, demanda_id=d.id)
         _recontar_busquedas(db, d.id)
         db.commit()

@@ -193,7 +193,7 @@ async def test_confirmation_opens_each_candidate_and_reads_the_pdf_at_once(db):
     assert d2.texto_demanda and d2.monto == 2000000 and d2.partes_rut and d2.litigantes
     assert d2.procedimiento == "Ejecutivo Obligación de Dar"
     d1 = _dem(db, "C-1001-2026")
-    assert d1.pdf_storage_key is None and d1.texto_demanda is None
+    assert d1.pdf_storage_key == "" and d1.texto_demanda is None  # verifier B1: marked, never fetched
     db.expire_all()
     assert db.query(CausaRevisada).filter_by(rol="C-1001-2026").one().tiene_abogado is True
     assert db.query(CausaRevisada).filter_by(rol="C-1002-2026").one().demanda_id == d2.id
