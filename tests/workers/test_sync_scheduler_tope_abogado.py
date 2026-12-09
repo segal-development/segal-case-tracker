@@ -110,7 +110,7 @@ async def _run_cycle(db, lawyer_ids, hanging_ids, monkeypatch):
 
 
 def test_default_limit_is_45_minutes():
-    assert Settings.model_fields["SYNC_LAWYER_MAX_MINUTES"].default == 45
+    assert Settings.model_fields["SYNC_LAWYER_MAX_MINUTES"].default == 180
 
 
 async def test_a_hanging_lawyer_is_cut_and_the_next_one_still_syncs(db, monkeypatch):

@@ -460,7 +460,7 @@ class Settings(BaseSettings):
     # Hard time limit for ONE lawyer+competencia sync unit (minutes). When it runs
     # out the unit is cancelled, its browser closed, a failed sync_history row is
     # written and the cycle goes on with the next lawyer (estacion-resiliencia S6).
-    SYNC_LAWYER_MAX_MINUTES: float = 45
+    SYNC_LAWYER_MAX_MINUTES: float = 180  # 09/12: 45 cut normal big carteras (3.000+ causas)
 
     # Presentación worker (Slice 2a — scaffolding). Master gate defaults OFF:
     # while False the station-side worker only logs queue depth and claims/
