@@ -169,13 +169,15 @@ async def test_every_attempt_goes_through_the_driver_so_failed_ones_are_counted(
 
 
 @pytest.mark.asyncio
-async def test_cap_exhaustion_still_stops_without_recording_a_failure(db, monkeypatch):
-    # 0 now means "no daily cap" (estacion-resiliencia S3.1): exhaust a cap of 1 instead.
+async def test_daily_cap_exhaustion_never_stops_the_listing(db, monkeypatch):
+    """S28.1: the listing opens no modal, so the daily modal cap (S25) never stops it."""
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
     svc._registrar_detalle(db, HOY)
     b, trs = _b(db, 2)
-    res = await _run(db, FakeDriver(tribunales=trs), b)
-    assert res["tope"] is True and b.tribunales_fallidos == 0 and b.tribunales_revisados == 0
+    drv = FakeDriver(tribunales=trs)
+    res = await _run(db, drv, b)
+    assert res["tope"] is False and drv.modales_abiertos == []
+    assert (b.estado, b.tribunales_fallidos, b.tribunales_revisados) == ("lista", 0, 2)
 
 
 def test_siguiente_busqueda_skips_a_paused_search(db):

@@ -1,6 +1,6 @@
 """Station-loop hook for the on-request PJUD public "Búsqueda por Fecha" (S8-S12)."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -204,16 +204,30 @@ async def test_stale_catalogue_triggers_a_run(db):
 
 
 @pytest.mark.asyncio
-async def test_exhausted_daily_budget_skips_the_pending_search(db, monkeypatch):
+async def test_exhausted_daily_modal_cap_does_not_stop_the_listing(db, monkeypatch):
+    """Was ``..._skips_the_pending_search``: S28.1 the listing opens no modal, so the daily modal cap
+    (S25) only stops the confirmation queue."""
     _pendiente(db)
     _catalogo(db)
     from app.services import pjud_busqueda_fecha as svc
 
-    # 0 now means "no daily cap" (S3.1), so exhaust a cap of 1 instead.
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
     svc._registrar_detalle(db, NOW.date())
     run, _ = await _hook(db)
+    run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_daily_modal_cap_skips_the_confirmation(db, monkeypatch):
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    _guardada(db)
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
+    svc._registrar_detalle(db, NOW.date())
+    run, eg = await _hook(db)
     run.assert_not_called()
+    eg.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -479,31 +493,288 @@ def _fakes(calls, *, backfill_result=None):
 
 
 @pytest.mark.asyncio
-async def test_run_backfills_only_when_the_search_has_no_work(db, monkeypatch):
+async def test_run_confirms_only_when_no_search_has_listing_work(db, monkeypatch):
+    """S28.5 (was ``test_run_backfills_only_when_the_search_has_no_work``): one run lists first and,
+    in the same browser session, goes on with the confirmation queue once the listing has no work,
+    instead of leaving it for the next 5-minute fire."""
     from app.services import pjud_busqueda_fecha as svc
 
     _catalogo(db)
     _guardada(db)
     calls = []
 
-    async def fake_completar(_db, driver, **kw):
-        calls.append("backfill")
-        return {"completadas": 1}
+    async def fake_confirmar(_db, driver, **kw):
+        calls.append("confirmar")
+        return {"confirmadas": 1}
 
     async def fake_procesar(_db, driver, b, **kw):
-        calls.append("search")
+        calls.append("listar")
         b.estado = "lista"
         _db.commit()
         return {}
 
-    monkeypatch.setattr(svc, "completar_pendientes", fake_completar)
+    monkeypatch.setattr(svc, "confirmar_pendientes", fake_confirmar)
     monkeypatch.setattr(svc, "procesar_busqueda", fake_procesar)
     scraper, driver = _fakes(calls)
     with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
          patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
         stats = await ss._run_publico_busqueda(db)
-        assert calls == ["backfill"] and stats["backfill"] == {"completadas": 1}
+        assert calls == ["confirmar"] and stats["confirmacion"] == {"confirmadas": 1}
         calls.clear()
-        _pendiente(db)  # an active search with work: it goes first and the backfill waits
+        _pendiente(db)  # a search with listing work goes first; the queue follows in the same run
         stats = await ss._run_publico_busqueda(db)
-        assert calls == ["search"] and "backfill" not in stats
+        assert calls == ["listar", "confirmar"]
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_confirm_while_the_listing_is_paused_for_the_hour(db, monkeypatch):
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    _guardada(db)
+    _pendiente(db)
+    calls = []
+
+    async def fake_procesar(_db, driver, b, **kw):
+        calls.append("listar")
+        b.pausa_hasta = datetime.utcnow() + timedelta(minutes=30)
+        _db.commit()
+        return {"tope_hora": True}
+
+    async def fake_confirmar(_db, driver, **kw):
+        calls.append("confirmar")
+        return {}
+
+    monkeypatch.setattr(svc, "procesar_busqueda", fake_procesar)
+    monkeypatch.setattr(svc, "confirmar_pendientes", fake_confirmar)
+    scraper, driver = _fakes(calls)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        await ss._run_publico_busqueda(db)
+    assert calls == ["listar"]
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_confirm_when_tracking_started_failing(db, monkeypatch):
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    _guardada(db)
+    calls = []
+
+    async def fake_confirmar(_db, driver, **kw):
+        calls.append("confirmar")
+        return {}
+
+    monkeypatch.setattr(svc, "confirmar_pendientes", fake_confirmar)
+    monkeypatch.setattr(svc, "seguimiento_fallando", lambda _db: True)
+    scraper, driver = _fakes(calls)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        await ss._run_publico_busqueda(db)
+    assert calls == []
+
+
+# --- S28.5: pace. Fakes + a fake clock drive the real 5-minute job for hours --------------------
+class _Reloj:
+    """Fake wall clock (naive UTC) shared by the service, the driver and the scheduler."""
+
+    def __init__(self, inicio):
+        self.t = inicio
+
+    def avanzar(self, segundos):
+        from datetime import timedelta
+
+        self.t += timedelta(seconds=segundos)
+
+
+def _instalar_reloj(monkeypatch, reloj):
+    import types
+    from datetime import UTC
+    from zoneinfo import ZoneInfo
+
+    from app.services import pjud_busqueda_fecha as svc
+
+    class FakeDT(datetime):
+        @classmethod
+        def utcnow(cls):
+            return reloj.t
+
+        @classmethod
+        def now(cls, tz=None):
+            return reloj.t.replace(tzinfo=UTC).astimezone(tz) if tz else reloj.t
+
+    async def dormir(segundos):
+        reloj.avanzar(segundos)
+
+    monkeypatch.setattr(svc, "datetime", FakeDT)
+    monkeypatch.setattr(svc, "asyncio", types.SimpleNamespace(sleep=dormir))
+    monkeypatch.setattr(svc, "random", types.SimpleNamespace(uniform=lambda a, b: (a + b) / 2))
+    monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "TEXTO")
+    chile = ZoneInfo("America/Santiago")
+    monkeypatch.setattr(ss, "_chile_now", lambda: reloj.t.replace(tzinfo=UTC).astimezone(chile).replace(tzinfo=None))
+    monkeypatch.setattr(ss, "egress_allowed", lambda: (True, "9.9.9.9", "allowed"))
+
+
+def _sim_fakes(reloj, acciones, *, filas_por_tribunal=10, durs=(15, 10, 5), vida_token=None, todos=None):
+    """Scraper + driver whose PJUD calls take fake time and are logged with their Chile hour.
+
+    ``vida_token`` (seconds) models the detalle JWT of a search answer (~30 min, L7): a modal opened
+    with an older token waits for the modal 60 s and fails (logged as ``modal_vencido``). ``todos``
+    (catalogue values) adds the single corte-"Todos" search (S3.3): one call answers all of them.
+    """
+    from datetime import timedelta
+    from pathlib import Path
+
+    from app.scrapper.pjud.publico_fecha import FilaResultado
+    from app.services import pjud_busqueda_fecha as svc
+
+    fix = Path(__file__).resolve().parents[1] / "fixtures" / "pjud_publico"
+    sin = (fix / "modal_sin_abogado.html").read_text(encoding="utf-8")
+    con = (fix / "modal_con_abogado.html").read_text(encoding="utf-8")
+    t_buscar, t_modal, t_pdf = durs
+    abiertos = {"browsers": 0}
+    emitidos: dict[str, datetime] = {}
+
+    class Scraper:
+        def __init__(self, headless=True):
+            pass
+
+        async def open_public_page(self):
+            abiertos["browsers"] += 1
+            return object()
+
+        async def stop(self):
+            pass
+
+    def _filas(trib, desde):
+        out = []
+        for i in range(filas_por_tribunal):
+            tok = f"tok-{trib}-{i}-{len(emitidos)}"
+            emitidos[tok] = reloj.t
+            out.append(FilaResultado(rol=f"C-{trib}{i:02d}-2026", fecha=desde, caratulado=f"BANCO {i} / PERSONA {i}",
+                                     tribunal=f"Juzgado {trib}", detalle=tok))
+        return out
+
+    class Driver:
+        def __init__(self, page):
+            pass
+
+        def _log(self, que):
+            acciones.append((svc._clave_hora(reloj.t), que))
+
+        async def buscar(self, corte, trib, desde, hasta):
+            reloj.avanzar(t_buscar)
+            self._log("buscar")
+            return _filas(trib, desde)
+
+        async def buscar_todos(self, desde, hasta):
+            if todos is None:
+                raise RuntimeError("PJUD rejected the search: Debe seleccionar un tribunal")
+            reloj.avanzar(t_buscar)
+            self._log("buscar")
+            return [f for v in todos for f in _filas(v, desde)]
+
+        async def abrir_detalle(self, fila):
+            if vida_token is not None and reloj.t - emitidos[fila.detalle] > timedelta(seconds=vida_token):
+                reloj.avanzar(60)
+                self._log("modal_vencido")
+                raise RuntimeError("Page.wait_for_function: Timeout 60000ms exceeded")
+            reloj.avanzar(t_modal)
+            self._log("modal")
+            return con if int(fila.rol.split("-")[1][-2:]) % 3 == 0 else sin
+
+        async def descargar_demanda(self, valor):
+            reloj.avanzar(t_pdf)
+            self._log("pdf")
+            return b"%PDF-1.4"
+
+    return Scraper, Driver, abiertos
+
+
+async def _simular(db, reloj, horas):
+    """Fire the job on its 5-minute slots; a slot that falls inside a running run is skipped
+    (APScheduler ``max_instances=1``), so the next run starts on the first slot after it ends."""
+    from datetime import timedelta
+
+    fin = reloj.t + timedelta(hours=horas)
+    slot = reloj.t
+    while slot < fin:
+        reloj.t = max(reloj.t, slot)
+        await ss._procesar_busquedas_publicas(db)
+        slot += timedelta(minutes=5)
+        while slot < reloj.t:
+            slot += timedelta(minutes=5)
+
+
+def _sim_busqueda(db, reloj, n_tribunales=20):
+    vals = [str(500 + i) for i in range(n_tribunales)]
+    for v in vals:
+        db.add(TribunalPublico(value=v, nombre=f"Juzgado {v}", actualizado_at=reloj.t))
+    b = BusquedaPublica(desde=date(2026, 12, 1), hasta=date(2026, 12, 5), tribunales=vals, estado="pendiente",
+                        creada_at=reloj.t)
+    db.add(b)
+    db.commit()
+    return b
+
+
+@pytest.mark.asyncio
+async def test_pace_reaches_the_hourly_budget_with_the_default_pauses(db, monkeypatch):
+    """S28.5: 20 tribunals × 10 C causas, default pauses (60 s / 20 s), budget 90, tracking healthy.
+    Every full hour must spend (almost) the whole budget, never more."""
+    from collections import Counter
+
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 90)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 60)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 20)
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+    reloj = _Reloj(datetime(2026, 12, 9, 12, 0))  # 09:00 Chile
+    _instalar_reloj(monkeypatch, reloj)
+    acciones: list = []
+    scraper, driver, _ = _sim_fakes(reloj, acciones)
+    _sim_busqueda(db, reloj)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        await _simular(db, reloj, horas=3)
+    por_hora = Counter(h for h, _ in acciones)
+    assert [por_hora[h] for h in ("2026-12-09T09", "2026-12-09T10")] >= [81, 81], por_hora
+    assert max(por_hora.values()) <= 91, por_hora  # a PDF after a paid modal may pass the cap by one
+
+
+def _pace_cfg(monkeypatch):
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 90)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_TRIBUNAL_S", 60)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 20)
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+
+
+@pytest.mark.asyncio
+async def test_pace_stays_at_the_budget_when_detalle_tokens_expire(db, monkeypatch):
+    """S28.5 reproduction: a "todos" search answered by ONE single search (S3.3, ~690 C causas). Its
+    detalle tokens live ~30 min (L7). Modal + inline PDF (S27.1) cost ~50 s per causa, so the old
+    one-phase run outlived the answer: after ~30 min every modal waited 60 s and failed, the hour's
+    budget was never reached, and the run kept going on the dead answer for hours (useful pace ~0).
+    Two phases (S28) re-search a tribunal right before confirming its causas, so every full hour
+    after the listing spends the budget on useful actions."""
+    from collections import Counter
+
+    _pace_cfg(monkeypatch)
+    reloj = _Reloj(datetime(2026, 12, 9, 12, 0))  # 09:00 Chile
+    _instalar_reloj(monkeypatch, reloj)
+    acciones: list = []
+    vals = [str(500 + i) for i in range(230)]
+    scraper, driver, _ = _sim_fakes(reloj, acciones, filas_por_tribunal=3, durs=(15, 20, 10), vida_token=30 * 60,
+                                    todos=vals)
+    for v in vals:
+        db.add(TribunalPublico(value=v, nombre=f"Juzgado {v}", actualizado_at=reloj.t))
+    db.add(BusquedaPublica(desde=date(2026, 12, 8), hasta=date(2026, 12, 8), tribunales=["todos"],
+                           estado="pendiente", creada_at=reloj.t))
+    db.commit()
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        await _simular(db, reloj, horas=4)
+    utiles = Counter(h for h, que in acciones if que != "modal_vencido")
+    vencidos = Counter(h for h, que in acciones if que == "modal_vencido")
+    horas = ("2026-12-09T10", "2026-12-09T11", "2026-12-09T12")
+    assert [utiles[h] >= 81 for h in horas] == [True, True, True], (utiles, vencidos)
+    assert sum(vencidos.values()) == 0, vencidos

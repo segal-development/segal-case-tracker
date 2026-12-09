@@ -8,18 +8,18 @@ import hashlib
 import hmac
 import logging
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.config import settings
 from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica, BusquedaPublicaDemanda
-from app.models.demanda_publica import DemandaPublica
+from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica
 from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkToken
 from app.models.tribunal_publico import TribunalPublico
 from app.services import app_settings, storage_service
@@ -44,6 +44,20 @@ def hash_token(token: str) -> str:
 
 def _invalid() -> HTTPException:
     return HTTPException(status_code=404, detail=INVALID_DETAIL, headers=_HEADERS)
+
+
+#: S28.4 filter ``estado_confirmacion``: "todas" (default) | "confirmadas" | "por_confirmar".
+EstadoConfirmacion = Literal["todas", "confirmadas", "por_confirmar"]
+
+
+def _visibles(query, estado_confirmacion: str | None = None):
+    """S28.2: ``con_abogado`` causas never appear; optionally only one confirmation state."""
+    query = query.filter(DemandaPublica.estado_confirmacion != CON_ABOGADO)
+    if estado_confirmacion == "confirmadas":
+        query = query.filter(DemandaPublica.estado_confirmacion == CONFIRMADA)
+    elif estado_confirmacion == "por_confirmar":
+        query = query.filter(DemandaPublica.estado_confirmacion == POR_CONFIRMAR)
+    return query
 
 
 def _validate_token(db: Session, token: str) -> PublicLinkToken:
@@ -72,13 +86,14 @@ def listar_demandas(
     q: str | None = Query(None),
     busqueda_id: int | None = Query(None),
     estado: Literal["nuevas", "vistas"] | None = Query(None),
+    estado_confirmacion: EstadoConfirmacion | None = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
 ):
     _no_index(response)
     _validate_token(db, token)
-    query = db.query(DemandaPublica)
+    query = _visibles(db.query(DemandaPublica), estado_confirmacion)
     if busqueda_id is not None:
         query = query.filter(
             DemandaPublica.id.in_(
@@ -127,6 +142,7 @@ def listar_demandas(
                 "tiene_texto": bool(d.texto_demanda),
                 "vista": d.vista_at is not None,
                 "nueva": creada_at is not None and d.encontrada_at is not None and d.encontrada_at >= creada_at,
+                "estado_confirmacion": d.estado_confirmacion,
             }
             for d in rows
         ],
@@ -145,39 +161,89 @@ def _chile_today() -> date:
     return datetime.now(ZoneInfo("America/Santiago")).date()
 
 
+# S28.3 priorities: bounded so a request cannot load the station's matching (verifier A1).
+_Prioridad = Annotated[list[Annotated[str, StringConstraints(max_length=200)]], Field(max_length=50)]
+
+
 class BusquedaIn(BaseModel):
     desde: date
     hasta: date
     tribunales: list[str]
+    # S28.3: optional confirmation priorities.
+    prioridad_tribunales: _Prioridad | None = None
+    prioridad_demandantes: _Prioridad | None = None
+
+
+class PrioridadIn(BaseModel):
+    """S28.3: a field left out keeps its value; ``[]`` clears it."""
+
+    prioridad_tribunales: _Prioridad | None = None
+    prioridad_demandantes: _Prioridad | None = None
 
 
 def _unprocessable(detail: str) -> HTTPException:
     return HTTPException(status_code=422, detail=detail, headers=_HEADERS)
 
 
-def _nuevas(db: Session, b: BusquedaPublica) -> int:
-    """Demandas linked to the search that it stored itself (same rule as the item ``nueva``)."""
-    return (
-        db.query(func.count(DemandaPublica.id))
-        .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
-        .filter(BusquedaPublicaDemanda.busqueda_id == b.id, DemandaPublica.encontrada_at >= b.creada_at)
-        .scalar()
-        or 0
-    )
+def _prioridad_tribunales(db: Session, valores: list[str] | None) -> list[str] | None:
+    """Catalogue values, deduplicated; 422 "Tribunal no válido: <v>" otherwise (same as the search)."""
+    if valores is None:
+        return None
+    limpios = list(dict.fromkeys(v.strip() for v in valores if v and v.strip()))
+    if limpios:
+        catalogo = {v for (v,) in db.query(TribunalPublico.value).filter(TribunalPublico.value.in_(limpios))}
+        for v in limpios:
+            if v not in catalogo:
+                raise _unprocessable(f"Tribunal no válido: {v}")
+    return limpios
 
 
-def _sin_revisar(db: Session, b: BusquedaPublica) -> int:
-    """Linked demandas nobody has opened yet."""
-    return (
-        db.query(func.count(DemandaPublica.id))
-        .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
-        .filter(BusquedaPublicaDemanda.busqueda_id == b.id, DemandaPublica.vista_at.is_(None))
-        .scalar()
-        or 0
-    )
+def _prioridad_demandantes(textos: list[str] | None) -> list[str] | None:
+    """Trimmed, non-empty, deduplicated case-insensitively (first spelling kept)."""
+    if textos is None:
+        return None
+    vistos: dict[str, str] = {}
+    for t in textos:
+        limpio = " ".join(str(t or "").split())
+        if limpio and limpio.lower() not in vistos:
+            vistos[limpio.lower()] = limpio
+    return list(vistos.values())
 
 
-def _busqueda_dict(b: BusquedaPublica, nuevas: int, sin_revisar: int) -> dict:
+def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
+    """Per search: nuevas, sin_revisar and one count per confirmation state, in one grouped query.
+
+    ``nuevas`` and ``sin_revisar`` never count ``con_abogado`` causas (S28.2).
+    """
+    out = {i: {"nuevas": 0, "sin_revisar": 0, "confirmadas": 0, "por_confirmar": 0, "con_abogado": 0} for i in ids}
+    if not ids:
+        return out
+    for bid, creada, vista, encontrada, estado in (
+        db.query(
+            BusquedaPublicaDemanda.busqueda_id,
+            BusquedaPublica.creada_at,
+            DemandaPublica.vista_at,
+            DemandaPublica.encontrada_at,
+            DemandaPublica.estado_confirmacion,
+        )
+        .join(BusquedaPublica, BusquedaPublica.id == BusquedaPublicaDemanda.busqueda_id)
+        .join(DemandaPublica, DemandaPublica.id == BusquedaPublicaDemanda.demanda_id)
+        .filter(BusquedaPublicaDemanda.busqueda_id.in_(ids))
+        .all()
+    ):
+        c = out[bid]
+        if estado == CON_ABOGADO:
+            c["con_abogado"] += 1
+            continue
+        c["confirmadas" if estado == CONFIRMADA else "por_confirmar"] += 1
+        if vista is None:
+            c["sin_revisar"] += 1
+        if encontrada is not None and creada is not None and encontrada >= creada:
+            c["nuevas"] += 1
+    return out
+
+
+def _busqueda_dict(b: BusquedaPublica, conteos: dict) -> dict:
     return {
         "id": b.id,
         "desde": b.desde,
@@ -189,8 +255,14 @@ def _busqueda_dict(b: BusquedaPublica, nuevas: int, sin_revisar: int) -> dict:
         "tribunales_fallidos": b.tribunales_fallidos or 0,
         "encontradas": b.encontradas,
         "guardadas": b.guardadas,
-        "nuevas": nuevas,
-        "sin_revisar": sin_revisar,
+        "nuevas": conteos["nuevas"],
+        "sin_revisar": conteos["sin_revisar"],
+        # S28.1: counts per confirmation state (``encontradas`` = confirmadas + por_confirmar).
+        "confirmadas": conteos["confirmadas"],
+        "por_confirmar": conteos["por_confirmar"],
+        "con_abogado": conteos["con_abogado"],
+        "prioridad_tribunales": list(b.prioridad_tribunales or []),
+        "prioridad_demandantes": list(b.prioridad_demandantes or []),
         "creada_at": b.creada_at,
         "iniciada_at": b.iniciada_at,
         "pausa_hasta": b.pausa_hasta,
@@ -199,7 +271,7 @@ def _busqueda_dict(b: BusquedaPublica, nuevas: int, sin_revisar: int) -> dict:
 
 
 def _busqueda_out(db: Session, b: BusquedaPublica) -> dict:
-    return _busqueda_dict(b, _nuevas(db, b), _sin_revisar(db, b))
+    return _busqueda_dict(b, _conteos_busquedas(db, [b.id])[b.id])
 
 
 TODOS_NOMBRE = "Todos los tribunales"
@@ -212,24 +284,8 @@ def listar_busquedas(token: str, response: Response, db: Session = Depends(get_d
     busquedas = db.query(BusquedaPublica).order_by(BusquedaPublica.creada_at.desc(), BusquedaPublica.id.desc()).all()
     if not busquedas:
         return {"items": []}
-    # Grouped queries, independent of the number of searches.
-    nuevas: dict[int, int] = {}
-    sin_revisar: dict[int, int] = {}
-    for bid, creada, vista, encontrada in (
-        db.query(
-            BusquedaPublicaDemanda.busqueda_id,
-            BusquedaPublica.creada_at,
-            DemandaPublica.vista_at,
-            DemandaPublica.encontrada_at,
-        )
-        .join(BusquedaPublica, BusquedaPublica.id == BusquedaPublicaDemanda.busqueda_id)
-        .join(DemandaPublica, DemandaPublica.id == BusquedaPublicaDemanda.demanda_id)
-        .all()
-    ):
-        if vista is None:
-            sin_revisar[bid] = sin_revisar.get(bid, 0) + 1
-        if encontrada is not None and creada is not None and encontrada >= creada:
-            nuevas[bid] = nuevas.get(bid, 0) + 1
+    # One grouped query, independent of the number of searches.
+    conteos = _conteos_busquedas(db, [b.id for b in busquedas])
     valores = {v for b in busquedas for v in (b.tribunales or []) if v != TODOS}
     nombres = (
         dict(db.query(TribunalPublico.value, TribunalPublico.nombre).filter(TribunalPublico.value.in_(valores)).all())
@@ -238,7 +294,7 @@ def listar_busquedas(token: str, response: Response, db: Session = Depends(get_d
     )
     items = []
     for b in busquedas:
-        d = _busqueda_dict(b, nuevas.get(b.id, 0), sin_revisar.get(b.id, 0))
+        d = _busqueda_dict(b, conteos[b.id])
         vals = list(b.tribunales or [])
         d["tribunales_nombres"] = [TODOS_NOMBRE] if vals == [TODOS] else [nombres.get(v, v) for v in vals]
         items.append(d)
@@ -276,6 +332,8 @@ def crear_busqueda(token: str, body: BusquedaIn, response: Response, db: Session
             if v == TODOS or v not in catalogo:
                 raise _unprocessable(f"Tribunal no válido: {v}")
         total = len(valores)
+    prioridad_tribunales = _prioridad_tribunales(db, body.prioridad_tribunales)
+    prioridad_demandantes = _prioridad_demandantes(body.prioridad_demandantes)
     if db.query(BusquedaPublica.id).filter(BusquedaPublica.estado.in_(ESTADOS_ACTIVOS)).first() is not None:
         raise HTTPException(status_code=409, detail=CONFLICT_DETAIL, headers=_HEADERS)
     b = BusquedaPublica(
@@ -285,8 +343,35 @@ def crear_busqueda(token: str, body: BusquedaIn, response: Response, db: Session
         estado="pendiente",
         tribunales_total=total,
         creada_at=datetime.utcnow(),
+        prioridad_tribunales=prioridad_tribunales,
+        prioridad_demandantes=prioridad_demandantes,
     )
     db.add(b)
+    db.commit()
+    db.refresh(b)
+    return _busqueda_out(db, b)
+
+
+BUSQUEDA_NO_ENCONTRADA = "Búsqueda no encontrada."
+
+
+@router.patch("/demandas/{token}/busquedas/{busqueda_id}/prioridad")
+def cambiar_prioridad(
+    token: str, busqueda_id: int, body: PrioridadIn, response: Response, db: Session = Depends(get_db)
+):
+    """S28.3: change the confirmation priorities of a search, also while it runs."""
+    _no_index(response)
+    _validate_token(db, token)
+    b = db.get(BusquedaPublica, busqueda_id)
+    if b is None:
+        raise HTTPException(status_code=404, detail=BUSQUEDA_NO_ENCONTRADA, headers=_HEADERS)
+    campos = body.model_fields_set
+    tribunales = _prioridad_tribunales(db, body.prioridad_tribunales or [])
+    demandantes = _prioridad_demandantes(body.prioridad_demandantes or [])
+    if "prioridad_tribunales" in campos:
+        b.prioridad_tribunales = tribunales
+    if "prioridad_demandantes" in campos:
+        b.prioridad_demandantes = demandantes
     db.commit()
     db.refresh(b)
     return _busqueda_out(db, b)
@@ -302,18 +387,23 @@ def busqueda_actual(token: str, response: Response, db: Session = Depends(get_db
 
 @router.get("/demandas/{token}/export")
 def exportar_demandas(
-    token: str, request: Request, response: Response, busqueda_id: int = Query(...), db: Session = Depends(get_db)
+    token: str,
+    request: Request,
+    response: Response,
+    busqueda_id: int = Query(...),
+    estado_confirmacion: EstadoConfirmacion | None = Query(None),
+    db: Session = Depends(get_db),
 ):
     _no_index(response)
     _validate_token(db, token)
     creada_at = db.query(BusquedaPublica.creada_at).filter(BusquedaPublica.id == busqueda_id).first()
     if creada_at is None:
-        raise HTTPException(status_code=404, detail="Búsqueda no encontrada.", headers=_HEADERS)
+        raise HTTPException(status_code=404, detail=BUSQUEDA_NO_ENCONTRADA, headers=_HEADERS)
     creada = creada_at[0]
     con_rut = app_settings.get_int(db, app_settings.KEY_DEMANDAS_RUT_EN_EXCEL, 0) == 1
     base = (settings.PUBLICO_API_BASE_URL or str(request.base_url)).rstrip("/")
     rows = (
-        db.query(DemandaPublica)
+        _visibles(db.query(DemandaPublica), estado_confirmacion)
         .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
         .filter(BusquedaPublicaDemanda.busqueda_id == busqueda_id)
         .order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.rol)
@@ -328,13 +418,22 @@ def exportar_demandas(
                 "caratulado": de.caratula_completa(d.caratulado, d.litigantes),
                 "nueva": d.encontrada_at is not None and d.encontrada_at >= creada,
                 "texto_demanda": d.texto_demanda,
-                **de.partes_para_excel(d.litigantes, d.partes_rut, con_rut=con_rut),
+                # S28.1: a candidate not confirmed yet has no litigantes: names from its carátula.
+                **de.partes_para_excel(
+                    d.litigantes or _desde_caratula(d), d.partes_rut, con_rut=con_rut
+                ),
                 "url_pdf": f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pdf_storage_key else None,
                 "monto": d.monto,
+                "estado_confirmacion": d.estado_confirmacion,
             }
             for d in rows
         ]
     }
+
+
+def _desde_caratula(d: DemandaPublica) -> list[dict]:
+    """Names of a candidate not confirmed yet come from its carátula (never for confirmed rows)."""
+    return de.litigantes_desde_caratula(d.caratulado) if d.estado_confirmacion == POR_CONFIRMAR else []
 
 
 _PDF_HEADERS = {**_HEADERS, "Referrer-Policy": "no-referrer"}
@@ -348,7 +447,11 @@ def abrir_pdf(token: str, demanda_id: int, db: Session = Depends(get_db)):
     unknown id → 404 "Link no válido.".
     """
     _validate_token(db, token)
-    clave = db.query(DemandaPublica.pdf_storage_key).filter(DemandaPublica.id == demanda_id).scalar()
+    clave = (
+        db.query(DemandaPublica.pdf_storage_key)
+        .filter(DemandaPublica.id == demanda_id, DemandaPublica.estado_confirmacion != CON_ABOGADO)
+        .scalar()
+    )
     # Only this demand's own PDF: a tampered key must never reach other objects of the bucket.
     if not clave or clave != storage_service.demanda_publica_pdf_key(demanda_id):
         raise _invalid()
@@ -366,7 +469,7 @@ def detalle_demanda(token: str, demanda_id: int, response: Response, db: Session
     _no_index(response)
     _validate_token(db, token)
     d = db.query(DemandaPublica).filter(DemandaPublica.id == demanda_id).first()
-    if d is None:
+    if d is None or d.estado_confirmacion == CON_ABOGADO:
         raise _invalid()
     return {
         "id": d.id,
@@ -382,13 +485,15 @@ def detalle_demanda(token: str, demanda_id: int, response: Response, db: Session
         "petitorio": d.petitorio or [],
         "texto_demanda": de.limpiar_texto(d.texto_demanda),
         "vista": d.vista_at is not None,
+        "estado_confirmacion": d.estado_confirmacion,
     }
 
 
 @router.post("/demandas/{token}/{demanda_id}/vista", status_code=204)
 def marcar_vista(token: str, demanda_id: int, db: Session = Depends(get_db)):
     _validate_token(db, token)
-    if db.query(DemandaPublica.id).filter(DemandaPublica.id == demanda_id).first() is None:
+    visible = DemandaPublica.estado_confirmacion != CON_ABOGADO  # verifier A4: no existence leak
+    if db.query(DemandaPublica.id).filter(DemandaPublica.id == demanda_id, visible).first() is None:
         raise _invalid()
     # First opener wins: only a NULL ``vista_at`` is written.
     db.query(DemandaPublica).filter(DemandaPublica.id == demanda_id, DemandaPublica.vista_at.is_(None)).update(

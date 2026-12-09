@@ -9,7 +9,7 @@ from app.models.busqueda_publica import BusquedaPublica
 from app.models.demanda_publica import DemandaPublica
 from app.models.tribunal_publico import TribunalPublico
 from app.services import pjud_busqueda_fecha as svc
-from tests.services.test_pjud_busqueda_fecha import D, H, HOY, TRIB, FakeDriver, almacen_en_memoria  # noqa: F401
+from tests.services.test_pjud_busqueda_fecha import D, H, HOY, TRIB, FakeDriver, _proc, almacen_en_memoria  # noqa: F401
 
 AHORA = datetime(2026, 11, 27, 12, 30)  # 09:30 Chile
 
@@ -32,7 +32,7 @@ def _busq(db):
 
 @pytest.mark.asyncio
 async def test_capture_at_save_ruts_token_and_monto(db):
-    await svc.procesar_busqueda(db, FakeDriver(), _busq(db), hoy=HOY)
+    await _proc(db, FakeDriver(), _busq(db))  # S28: captured at confirmation
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     assert d.pjud_doc_token == "FAKE.JWT.DEMANDA-2"
     assert d.monto == 1500000  # S27.1: the PDF is read at save again, so is the monto
@@ -47,7 +47,7 @@ async def test_capture_at_save_ruts_token_and_monto(db):
 @pytest.mark.asyncio
 async def test_no_monto_in_text_leaves_it_null(db, monkeypatch):
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "sin monto")
-    await svc.procesar_busqueda(db, FakeDriver(), _busq(db), hoy=HOY)
+    await _proc(db, FakeDriver(), _busq(db))
     assert {d.monto for d in db.query(DemandaPublica).all()} == {None}
 
 

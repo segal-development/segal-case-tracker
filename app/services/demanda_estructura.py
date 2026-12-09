@@ -179,6 +179,21 @@ def _por_codigo(items, codigo: str) -> list[dict]:
     return out
 
 
+def litigantes_desde_caratula(caratulado) -> list[dict]:
+    """S28.1: names-only parties of a candidate not confirmed yet, from "DEMANDANTE/DEMANDADO".
+
+    Only when the carátula splits into exactly two non-empty sides; otherwise ``[]`` (never guessed).
+    PJUD cuts its listing carátula at ~25 chars, so a name may be truncated until the modal is read.
+    """
+    lados = [_nombre(x) for x in str(caratulado or "").split("/")]
+    if len(lados) != 2 or not all(lados):
+        return []
+    return [
+        {"participante": "DTE.", "persona": "", "nombre": lados[0]},
+        {"participante": "DDO.", "persona": "", "nombre": lados[1]},
+    ]
+
+
 def partes_para_excel(litigantes_json, partes_rut, *, con_rut: bool) -> dict:
     """Names (from litigantes) and RUTs (from the stored parties, only when ``con_rut``) joined " / "."""
     out = {}

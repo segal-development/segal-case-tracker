@@ -75,12 +75,18 @@ def _busq(db, desde=D, hasta=H):
 
 
 def _catalogo(db):
-    db.add(TribunalPublico(value="259", nombre=TRIB, actualizado_at=datetime.utcnow()))
-    db.commit()
+    if db.query(TribunalPublico).filter_by(value="259").first() is None:
+        db.add(TribunalPublico(value="259", nombre=TRIB, actualizado_at=datetime.utcnow()))
+        db.commit()
 
 
 async def _proc(db, drv, b=None, ahora=AHORA):
-    return await svc.procesar_busqueda(db, drv, b or _busq(db), hoy=HOY, ahora=ahora)
+    """S28: the listing, then the confirmation queue (modal + PDF at once), as one station run."""
+    b = b or _busq(db)
+    await svc.procesar_busqueda(db, drv, b, hoy=HOY, ahora=ahora)
+    _catalogo(db)
+    await svc.confirmar_pendientes(db, drv, hoy=HOY, ahora=ahora)
+    db.refresh(b)
 
 
 async def _bf(db, drv, ahora=AHORA):
@@ -111,7 +117,7 @@ async def test_search_reads_each_pdf_right_after_its_modal_and_stores_it(db):
     assert set(almacen().tipos.values()) == {"application/pdf"}
     assert d2.texto_demanda == TEXTO and d2.monto == 2000000 and d2.petitorio == []
     assert d2.procedimiento == "Ejecutivo Obligación de Dar" and d2.partes_rut
-    assert (b.estado, b.guardadas) == ("lista", 2)
+    assert (b.estado, b.guardadas, b.encontradas) == ("lista", 4, 2)
     assert svc.hay_pendientes_backfill(db) is False
 
 
@@ -121,7 +127,7 @@ async def test_search_counts_search_modals_and_pdfs_in_the_hourly_ledger(db, mon
     drv = Registro()
     await _proc(db, drv)
     assert len(drv.pdfs) == 2
-    assert svc.acciones_usadas_hora(db, AHORA) == 1 + len(drv.modales_abiertos) + len(drv.pdfs)
+    assert svc.acciones_usadas_hora(db, AHORA) == len(drv.busquedas) + len(drv.modales_abiertos) + len(drv.pdfs)
 
 
 @pytest.mark.asyncio
@@ -133,10 +139,9 @@ async def test_unreadable_pdf_in_the_search_saves_the_causa_without_pdf(db, pdf)
     d = _dem(db, "C-1002-2026")
     assert (d.pdf_storage_key, d.texto_demanda, d.monto) == (None, None, None)
     assert d.partes_rut and almacen().objetos == {}
-    assert (b.estado, b.guardadas) == ("lista", 2)
-    assert svc.hay_pendientes_backfill(db) is False  # tribunal not in the catalogue: not searchable yet
-    _catalogo(db)
-    assert svc.hay_pendientes_backfill(db) is True  # the backfill retries it
+    assert d.estado_confirmacion == "confirmada_sin_abogado"  # confirmed before its PDF
+    assert (b.estado, b.encontradas) == ("lista", 2)
+    assert svc.hay_por_confirmar(db) is True  # the queue retries the PDF once
 
 
 @pytest.mark.asyncio
@@ -150,7 +155,7 @@ async def test_upload_failure_keeps_the_causa_with_its_text_and_logs_a_warning(d
         await _proc(db, Registro(), b)
     d = _dem(db, "C-1002-2026")
     assert d.pdf_storage_key is None and d.texto_demanda == TEXTO and d.monto == 2000000
-    assert (b.estado, b.guardadas) == ("lista", 2)
+    assert (b.estado, b.encontradas) == ("lista", 2)
     assert any("upload" in r.getMessage().lower() and r.levelno == logging.WARNING for r in caplog.records)
 
 

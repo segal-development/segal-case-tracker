@@ -62,7 +62,7 @@ def _linked(db, b):
     return sorted(
         d.rol for d in db.query(DemandaPublica)
         .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
-        .filter(BusquedaPublicaDemanda.busqueda_id == b.id)
+        .filter(BusquedaPublicaDemanda.busqueda_id == b.id, DemandaPublica.estado_confirmacion != "con_abogado")
     )
 
 
@@ -72,7 +72,16 @@ def _get_rev(db, rol):
 
 
 async def _proc(db, drv, b, hoy=HOY_VIEJO):
+    """S28.1 listing phase."""
     return await svc.procesar_busqueda(db, drv, b, hoy=hoy)
+
+
+async def _proc_y_confirmar(db, drv, b, hoy=HOY_VIEJO):
+    """Listing, then the S28.2 confirmation queue (one station run)."""
+    r = await svc.procesar_busqueda(db, drv, b, hoy=hoy)
+    c = await svc.confirmar_pendientes(db, drv, hoy=hoy)
+    db.refresh(b)
+    return {**r, "tope": bool(c.get("tope"))}
 
 
 # --- tribunal + day cache ------------------------------------------------------------------------
@@ -152,13 +161,14 @@ async def test_causa_reviewed_with_lawyer_is_never_reopened(db):
 @pytest.mark.asyncio
 async def test_every_opened_causa_is_recorded(db):
     b = _busq(db)
-    await _proc(db, FakeDriver(), b, hoy=HOY_RECIENTE)
+    await _proc_y_confirmar(db, FakeDriver(), b, hoy=HOY_RECIENTE)
     ok = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     r = _get_rev(db, "C-1002-2026")
     assert (r.tiene_abogado, r.demanda_id) == (False, ok.id)
     assert abs(r.revisada_at - datetime.utcnow()) < timedelta(minutes=1)
     assert _get_rev(db, "C-1001-2026").tiene_abogado is True
-    assert _get_rev(db, "C-1001-2026").demanda_id is None
+    con = db.query(DemandaPublica).filter_by(rol="C-1001-2026").one()  # S28.2: kept as con_abogado
+    assert (con.estado_confirmacion, _get_rev(db, "C-1001-2026").demanda_id) == ("con_abogado", con.id)
     assert _get_rev(db, "C-1004-2026").tiene_abogado is True
     assert _get_rev(db, "E-967-2026") is None  # not a C role: never reviewed
 
@@ -193,9 +203,10 @@ async def test_older_than_7_days_is_reopened_and_still_without_lawyer_is_linked(
     d = _dem(db, "C-1002-2026", D25)
     _rev(db, "C-1002-2026", abogado=False, hace_dias=8, demanda=d)
     drv, b = FakeDriver(), _busq(db)
-    await _proc(db, drv, b, hoy=HOY_RECIENTE)
+    await _proc_y_confirmar(db, drv, b, hoy=HOY_RECIENTE)
     assert "C-1002-2026" in drv.modales_abiertos and "C-1002-2026" in _linked(db, b)
-    assert b.guardadas == 1  # only C-1003 is new; C-1002 was already stored
+    assert b.guardadas == 3  # C-1001, C-1003, C-1004 are new candidates; C-1002 was already stored
+    assert db.query(DemandaPublica).filter_by(rol="C-1002-2026").one().estado_confirmacion == "confirmada_sin_abogado"
     assert abs(_get_rev(db, "C-1002-2026").revisada_at - datetime.utcnow()) < timedelta(minutes=1)
 
 
@@ -210,7 +221,7 @@ async def test_older_than_7_days_and_lawyer_found_is_unlinked(db):
             return (FIX / "modal_con_abogado.html").read_text(encoding="utf-8")
 
     drv, b = ConAbogado(), _busq(db)
-    await _proc(db, drv, b, hoy=HOY_RECIENTE)
+    await _proc_y_confirmar(db, drv, b, hoy=HOY_RECIENTE)
     assert "C-1002-2026" in drv.modales_abiertos
     assert "C-1002-2026" not in _linked(db, b)
     assert _get_rev(db, "C-1002-2026").tiene_abogado is True
@@ -222,7 +233,7 @@ async def test_reopening_spends_the_daily_cap(db, monkeypatch):
     d = _dem(db, "C-1002-2026", D25)
     _rev(db, "C-1002-2026", abogado=False, hace_dias=8, demanda=d)
     drv, b = FakeDriver(), _busq(db)
-    r = await _proc(db, drv, b, hoy=HOY_RECIENTE)
+    r = await _proc_y_confirmar(db, drv, b, hoy=HOY_RECIENTE)
     assert r["tope"] is True and svc.detalles_usados_hoy(db, HOY_RECIENTE) == 1
 
 
@@ -246,10 +257,12 @@ async def test_requerying_a_recent_day_updates_instead_of_duplicating(db):
 
 
 @pytest.mark.asyncio
-async def test_cap_hit_marks_no_day(db, monkeypatch):
+async def test_listed_days_are_closed_even_when_the_daily_cap_stops_the_confirmation(db, monkeypatch):
+    """Was ``test_cap_hit_marks_no_day``: S28.1 a day is complete once every C row is saved as a
+    candidate; the daily modal cap only delays their confirmation."""
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 1, raising=False)
-    r = await _proc(db, FakeDriver(), _busq(db), hoy=HOY_RECIENTE)
-    assert r["tope"] is True and db.query(TribunalDiaRevisado).count() == 0
+    r = await _proc_y_confirmar(db, FakeDriver(), _busq(db), hoy=HOY_RECIENTE)
+    assert r["tope"] is True and db.query(TribunalDiaRevisado).count() == 3
 
 
 @pytest.mark.asyncio

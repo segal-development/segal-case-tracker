@@ -1,4 +1,8 @@
-"""procesar_busqueda: on-request public date search → DemandaPublica rows linked to the search."""
+"""On-request public date search → DemandaPublica rows linked to the search.
+
+S28: ``procesar_busqueda`` lists (candidates ``por_confirmar``) and ``confirmar_pendientes`` opens the
+modals; ``_proc`` runs both, as one station run does.
+"""
 
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -8,7 +12,7 @@ import pytest
 from app.config import settings
 from app.models.busqueda_publica import BusquedaPublica, BusquedaPublicaDemanda
 from app.models.court import Court
-from app.models.demanda_publica import DemandaPublica
+from app.models.demanda_publica import CON_ABOGADO, DemandaPublica
 from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
 from app.services import pjud_busqueda_fecha as svc
@@ -116,19 +120,39 @@ def _busq(db, tribunales=("259",), desde=D, hasta=H, **kw):
     return b
 
 
-async def _proc(db, driver, b, hoy=HOY):
+def _catalogo_de(db, driver):
+    """The confirmation maps the causa's tribunal name to its PJUD value through the catalogue."""
+    existentes = {v for (v,) in db.query(TribunalPublico.value)}
+    for v, n in driver.tribunales:
+        if v not in existentes:
+            db.add(TribunalPublico(value=v, nombre=n, actualizado_at=datetime.utcnow()))
+    db.commit()
+
+
+async def _listar(db, driver, b, hoy=HOY):
+    """S28.1 listing phase only."""
     return await svc.procesar_busqueda(db, driver, b, hoy=hoy)
 
 
+async def _proc(db, driver, b, hoy=HOY):
+    """S28: the listing, then the confirmation queue, as one station run does."""
+    r = await svc.procesar_busqueda(db, driver, b, hoy=hoy)
+    _catalogo_de(db, driver)
+    c = await svc.confirmar_pendientes(db, driver, hoy=hoy)
+    db.refresh(b)
+    return {**r, "tope": bool(c.get("tope")), "confirmacion": c}
+
+
 def _roles(db):
-    return sorted(r.rol for r in db.query(DemandaPublica).all())
+    """Causas shown on the page: every state but ``con_abogado``."""
+    return sorted(r.rol for r in db.query(DemandaPublica).filter(DemandaPublica.estado_confirmacion != CON_ABOGADO))
 
 
 def _linked(db, b):
     return sorted(
         d.rol for d in db.query(DemandaPublica)
         .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
-        .filter(BusquedaPublicaDemanda.busqueda_id == b.id)
+        .filter(BusquedaPublicaDemanda.busqueda_id == b.id, DemandaPublica.estado_confirmacion != CON_ABOGADO)
     )
 
 
@@ -140,7 +164,7 @@ async def test_stores_only_causas_without_defendant_lawyer_and_links_them(db):
     assert _roles(db) == ["C-1002-2026", "C-1003-2026"]
     assert _linked(db, b) == _roles(db)
     assert "E-967-2026" not in drv.modales_abiertos and "V-77-2026" not in drv.modales_abiertos
-    assert (b.estado, b.encontradas, b.guardadas) == ("lista", 2, 2)
+    assert (b.estado, b.encontradas, b.guardadas) == ("lista", 2, 4)  # S28.1: every C row saved as a candidate
     assert (b.tribunales_total, b.tribunales_revisados) == (1, 1)
     assert b.iniciada_at is not None and b.terminada_at is not None
 
@@ -148,7 +172,7 @@ async def test_stores_only_causas_without_defendant_lawyer_and_links_them(db):
 @pytest.mark.asyncio
 async def test_one_search_call_per_tribunal_with_corte_zero_and_whole_range(db):
     drv = FakeDriver(tribunales=[("259", TRIB), ("260", "2º")])
-    await _proc(db, drv, _busq(db, tribunales=("259", "260")))
+    await _listar(db, drv, _busq(db, tribunales=("259", "260")))
     assert drv.busquedas == [("0", "259", D, H), ("0", "260", D, H)]
     assert drv.listados == []  # a search never lists tribunals
 
@@ -189,7 +213,7 @@ async def test_stored_fields_pdf_text_and_no_rut(db):
 @pytest.mark.asyncio
 async def test_failed_pdf_text_still_stores_the_causa_with_null_text(db):
     await _proc(db, FakeDriver(pdf=RuntimeError("boom")), _busq(db))
-    rows = db.query(DemandaPublica).all()
+    rows = db.query(DemandaPublica).filter(DemandaPublica.estado_confirmacion != CON_ABOGADO).all()
     assert len(rows) == 2 and all(r.texto_demanda is None for r in rows)
 
 
@@ -208,7 +232,7 @@ async def test_existing_causas_are_linked_not_reopened(db):
     drv = FakeDriver()
     b2 = _busq(db)
     await _proc(db, drv, b2)
-    assert db.query(DemandaPublica).count() == 2
+    assert db.query(DemandaPublica).count() == 4  # 2 confirmed + 2 kept as con_abogado
     assert "C-1002-2026" not in drv.modales_abiertos and "C-1003-2026" not in drv.modales_abiertos
     assert drv.pdfs == []
     assert _linked(db, b2) == ["C-1002-2026", "C-1003-2026"]
@@ -219,32 +243,34 @@ async def test_existing_causas_are_linked_not_reopened(db):
 async def test_row_error_does_not_abort_the_search(db):
     b = _busq(db)
     await _proc(db, FakeDriver(fail_modal={"C-1002-2026"}), b)
-    assert _roles(db) == ["C-1003-2026"]
-    assert b.estado == "lista" and (b.encontradas, b.guardadas) == (1, 1)
+    assert _roles(db) == ["C-1002-2026", "C-1003-2026"]
+    assert db.query(DemandaPublica).filter_by(rol="C-1002-2026").one().estado_confirmacion == "por_confirmar"
+    assert b.estado == "lista" and (b.encontradas, b.guardadas) == (2, 4)
 
 
 @pytest.mark.asyncio
-async def test_daily_cap_stops_for_today_and_resumes_next_day(db, monkeypatch):
+async def test_daily_cap_stops_the_confirmation_for_today_and_resumes_next_day(db, monkeypatch):
+    """S28: the daily modal cap only stops the confirmation; the listing is already complete."""
     monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 2, raising=False)
     drv = FakeDriver()
     b = _busq(db)
     r = await _proc(db, drv, b)
     assert r["tope"] is True
     assert len(drv.modales_abiertos) == 2
-    assert b.estado == "en_curso" and b.tribunales_revisados == 0 and b.terminada_at is None
+    assert b.estado == "lista" and b.tribunales_revisados == 1
     assert svc.detalles_usados_hoy(db, HOY) == 2
     # same day again: no budget, no modal
     drv2 = FakeDriver()
-    await _proc(db, drv2, b)
-    assert drv2.modales_abiertos == [] and b.estado == "en_curso"
-    # next day: fresh budget, the stored causas are linked, the rest is opened
+    await svc.confirmar_pendientes(db, drv2, hoy=HOY)
+    assert drv2.modales_abiertos == []
+    # next day: fresh budget, only the causas still por_confirmar are opened
     drv3 = FakeDriver()
-    r3 = await _proc(db, drv3, b, hoy=HOY + timedelta(days=1))
-    assert len(drv3.modales_abiertos) == 2
-    assert "C-1002-2026" not in drv3.modales_abiertos  # stored on day 1: linked, never reopened
-    assert b.estado == "lista" and b.tribunales_revisados == 1 and r3["tope"] is False
+    r3 = await svc.confirmar_pendientes(db, drv3, hoy=HOY + timedelta(days=1))
+    assert len(drv3.modales_abiertos) == 2 and not set(drv3.modales_abiertos) & set(drv.modales_abiertos)
+    assert "tope" not in r3 and svc.hay_por_confirmar(db) is False
+    db.refresh(b)
     assert _linked(db, b) == _roles(db) == ["C-1002-2026", "C-1003-2026"]
-    assert b.encontradas == 2 and b.guardadas == 2
+    assert b.encontradas == 2 and b.guardadas == 4
 
 
 @pytest.mark.asyncio
@@ -262,7 +288,7 @@ async def test_resume_continues_after_the_last_revisado_tribunal(db):
     b = _busq(db, tribunales=("259", "260", "261"), tribunales_revisados=2, tribunales_total=3)
     b.estado = "en_curso"
     db.commit()
-    await _proc(db, drv, b)
+    await _listar(db, drv, b)
     assert [x[1] for x in drv.busquedas] == ["261"]
     assert b.tribunales_revisados == 3 and b.estado == "lista"
 
@@ -277,7 +303,7 @@ async def test_progress_is_persisted_after_each_tribunal(db):
             seen.append(db.query(BusquedaPublica).one().tribunales_revisados)
             return await super().buscar(corte, tribunal, desde, hasta)
 
-    await _proc(db, Spy(tribunales=[("259", TRIB), ("260", "2º")]), _busq(db, tribunales=("259", "260")))
+    await _listar(db, Spy(tribunales=[("259", TRIB), ("260", "2º")]), _busq(db, tribunales=("259", "260")))
     assert seen == [0, 1]
 
 
