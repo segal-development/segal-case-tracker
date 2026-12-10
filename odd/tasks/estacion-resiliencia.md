@@ -39,3 +39,4 @@ What happened on 04/12/2026: the PJUD started rejecting the 5G connection ("La U
   - **In-cycle calls removed:** the cycle no longer runs the restart check. If it kept running it, the cycle could mark a request done without exiting, and the job would then find nothing to do.
   - **Not covered:** a hang that blocks the event loop itself (synchronous code) also stops this job.
 - **L9 (09/12):** with 45 min, 11 of 15 lawyer syncs overnight were cut as "tiempo máximo excedido", including normal big carteras (a full civil sync of ~3,000 causas takes over 2 h). Default raised to 180 min, which still stops an 11-hour hang like L7.
+- **L10 (10/12):** with search #5 confirming at 90/h, tracking runs kept ending `partial` ("3 consecutive per-case timeouts"). Marcelo: "Si dale". The S2 gate now also counts partial runs cut by per-case timeouts, so the background confirmation yields to tracking.

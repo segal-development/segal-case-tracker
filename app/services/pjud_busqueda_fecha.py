@@ -191,22 +191,27 @@ SEGUIMIENTO_FALLOS_SEGUIDOS = 3
 
 
 def seguimiento_fallando(db: Session) -> bool:
-    """True when the last 3 sync runs of the last 6 hours all ended ``failed``.
+    """True when the last 3 sync runs of the last 6 hours all ended ``failed`` or cut by timeouts.
 
-    Only recent runs count, so stale failures (syncs that stopped running) never stall the
-    search forever.
+    A ``partial`` run stopped by per-case timeouts counts too (L10): the background search then
+    yields so it never takes pace from tracking. Only recent runs count, so stale failures never
+    stall the search forever.
     """
     from app.models.sync_history import SyncHistory
 
     desde = datetime.utcnow() - timedelta(hours=6)
     ultimos = (
-        db.query(SyncHistory.status)
+        db.query(SyncHistory.status, SyncHistory.error_message)
         .filter(SyncHistory.started_at >= desde)
         .order_by(SyncHistory.started_at.desc(), SyncHistory.id.desc())
         .limit(SEGUIMIENTO_FALLOS_SEGUIDOS)
         .all()
     )
-    return len(ultimos) == SEGUIMIENTO_FALLOS_SEGUIDOS and all(s == "failed" for (s,) in ultimos)
+    return len(ultimos) == SEGUIMIENTO_FALLOS_SEGUIDOS and all(_en_problemas(s, e) for s, e in ultimos)
+
+
+def _en_problemas(estado: str, error: str | None) -> bool:
+    return estado == "failed" or (estado == "partial" and "per-case timeout" in (error or ""))
 
 
 def catalogo_vencido(db: Session, ahora: datetime | None = None) -> bool:
