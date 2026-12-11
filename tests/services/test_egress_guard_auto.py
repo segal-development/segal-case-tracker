@@ -13,6 +13,10 @@ FIVE_G = "186.9.145.83"
 NEW = "186.9.147.117"
 KEY_AUTO = "estacion_ips_auto"
 DAY = 24 * 60 * 60
+OFFICE = "186.10.251.189"
+#: Today's 5G/phone list shape (one entry per /16 the station has used).
+TODAY_LIST = "181.42.38.231,186.9.145.83,186.11.20.1,186.40.7.9,191.127.3.4"
+SAME_NET_REASON = " Motivo: la IP no es de la misma red de las ya autorizadas."
 
 
 def _auto_text(ip):
@@ -113,7 +117,75 @@ class TestDenyListWins:
         assert not any("autoricé" in s for s in sent)
 
 
+class TestMappedDenyCidr:
+    @pytest.mark.parametrize(
+        "deny",
+        ["::ffff:186.9.147.0/120", "::FFFF:186.9.147.0/120", "::ffff:ba09:9300/120",
+         "::ffff:186.9.0.0/112", "::ffff:0:0/96"],
+    )
+    def test_mapped_cidr_deny_entry_wins(self, monkeypatch, db, _iso, deny):
+        _, sent = _iso
+        monkeypatch.setattr(settings, "FORBIDDEN_EGRESS_IPS", deny)
+        _use(monkeypatch, NEW)
+        assert eg.egress_allowed() == (False, NEW, "not_allowed")
+        assert _get(db, app_settings.KEY_IPS_PERMITIDAS) == FIVE_G
+        assert _audit(db) == []
+        assert sent == [_blocked_text(NEW)]
+
+
+class TestSameNetworkOnly:
+    @pytest.mark.parametrize(
+        "listed", [FIVE_G, "186.9.145.80/28", "186.9.145.0/24", "::ffff:186.9.145.83"]
+    )
+    def test_ip_in_a_listed_16_is_auto_allowed(self, monkeypatch, db, _iso, listed):
+        _set(db, app_settings.KEY_IPS_PERMITIDAS, listed)
+        _use(monkeypatch, NEW)
+        assert eg.egress_allowed() == (True, NEW, "auto_allowed")
+        assert _get(db, app_settings.KEY_IPS_PERMITIDAS) == f"{listed},{NEW}"
+
+    def test_office_ip_is_blocked_with_reason(self, monkeypatch, db, _iso):
+        _, sent = _iso
+        _set(db, app_settings.KEY_IPS_PERMITIDAS, TODAY_LIST)
+        _use(monkeypatch, OFFICE)
+        assert eg.egress_allowed() == (False, OFFICE, "not_allowed")
+        assert sent == [_blocked_text(OFFICE) + SAME_NET_REASON]
+        assert _get(db, app_settings.KEY_IPS_PERMITIDAS) == TODAY_LIST
+        assert _audit(db) == []
+
+    def test_typo_only_list_never_auto_allows(self, monkeypatch, db, _iso):
+        _, sent = _iso
+        _set(db, app_settings.KEY_IPS_PERMITIDAS, "typo, 186.9.x")
+        _use(monkeypatch, NEW)
+        assert eg.egress_allowed() == (False, NEW, "not_allowed")
+        assert sent == [_blocked_text(NEW) + SAME_NET_REASON]
+        assert _get(db, app_settings.KEY_IPS_PERMITIDAS) == "typo, 186.9.x"
+        assert _audit(db) == []
+
+    def test_empty_list_never_auto_allows(self, monkeypatch, db, _iso):
+        """An empty list turns the allow-list off, so auto-allow is reached only through a stale
+        view (an admin emptied it between the read and the write): it must not write the IP."""
+        _, sent = _iso
+        monkeypatch.setattr(eg, "_read_allow_raw", lambda force=False: FIVE_G)
+        _set(db, app_settings.KEY_IPS_PERMITIDAS, "")
+        _use(monkeypatch, NEW)
+        assert eg.egress_allowed() == (False, NEW, "not_allowed")
+        assert sent == [_blocked_text(NEW) + SAME_NET_REASON]
+        assert _get(db, app_settings.KEY_IPS_PERMITIDAS) == ""
+        assert _audit(db) == []
+
+
 class TestOnlyPublicIpv4:
+    @pytest.mark.parametrize("ip", ["224.0.0.1", "239.255.255.250"])
+    def test_multicast_is_never_added(self, monkeypatch, db, _iso, ip):
+        _, sent = _iso
+        listed = f"{FIVE_G},224.0.0.5,239.255.1.1"  # same /16 listed: only multicast rejects
+        _set(db, app_settings.KEY_IPS_PERMITIDAS, listed)
+        _use(monkeypatch, ip)
+        assert eg.egress_allowed() == (False, ip, "not_allowed")
+        assert _get(db, app_settings.KEY_IPS_PERMITIDAS) == listed
+        assert _audit(db) == []
+        assert sent == [_blocked_text(ip)]
+
     @pytest.mark.parametrize(
         "ip",
         ["10.0.0.5", "192.168.1.2", "172.16.0.9", "127.0.0.1", "169.254.1.1", "240.0.0.1",
@@ -155,6 +227,17 @@ class TestDailyLimit:
             eg.egress_allowed()
         wall.t += DAY + 1
         _use(monkeypatch, "186.9.147.4")
+        assert eg.egress_allowed() == (True, "186.9.147.4", "auto_allowed")
+
+    def test_entry_exactly_24h_old_no_longer_counts(self, monkeypatch, db, _iso):
+        wall, _ = _iso
+        for ip in ("186.9.147.1", "186.9.147.2", "186.9.147.3"):
+            _use(monkeypatch, ip)
+            assert eg.egress_allowed()[2] == "auto_allowed"
+        wall.t += DAY - 1
+        _use(monkeypatch, "186.9.147.4")
+        assert eg.egress_allowed() == (False, "186.9.147.4", "not_allowed")
+        wall.t += 1
         assert eg.egress_allowed() == (True, "186.9.147.4", "auto_allowed")
 
     def test_limit_zero_turns_auto_allow_off(self, monkeypatch, db, _iso):
@@ -210,6 +293,16 @@ class TestFailClosed:
         monkeypatch.setattr(eg, "_session_factory", broken)
         _use(monkeypatch, NEW)
         assert eg.egress_allowed() == (False, NEW, "not_allowed")
+        assert sent == [_blocked_text(NEW)]
+
+    def test_empty_audit_fails_closed(self, monkeypatch, db, _iso):
+        """An empty audit must not read as 'no auto-adds yet' (that would reset the limit)."""
+        _, sent = _iso
+        _set(db, KEY_AUTO, "")
+        _use(monkeypatch, NEW)
+        assert eg.egress_allowed() == (False, NEW, "not_allowed")
+        assert _get(db, app_settings.KEY_IPS_PERMITIDAS) == FIVE_G
+        assert _get(db, KEY_AUTO) == ""
         assert sent == [_blocked_text(NEW)]
 
     def test_corrupt_audit_fails_closed(self, monkeypatch, db, _iso):

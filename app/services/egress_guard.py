@@ -48,6 +48,10 @@ EGRESS_WALL_CLOCK: Callable[[], float] = time.time
 AUTO_WINDOW_SECONDS = 24 * 60 * 60
 #: Appended to the not-allowed alert when the daily auto-allow limit is the cause.
 AUTO_LIMIT_REASON = "límite diario de IPs nuevas"
+#: Appended to the not-allowed alert when the IP is outside every /16 already on the list.
+AUTO_SAME_NET_REASON = "la IP no es de la misma red de las ya autorizadas"
+#: Auto-allow only inside a /16 already on the allow-list (the 5G/phone carrier ranges).
+AUTO_SAME_NET_PREFIX = 16
 
 #: Serialises auto-adds inside this process (the scheduler calls the guard from threads).
 _auto_lock = threading.Lock()
@@ -234,17 +238,59 @@ def _is_public_ipv4(ip: str) -> bool:
     return (
         addr.version == 4
         and addr.is_global
-        and not (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved)
+        and not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_reserved
+            or addr.is_multicast
+        )
     )
 
 
+_MAPPED_V4 = ipaddress.ip_network("::ffff:0:0/96")
+
+
+def _normalize_network(net):
+    """IPv4-mapped IPv6 network (``::ffff:a.b.c.d/96+n``) -> IPv4 network ``a.b.c.d/n``."""
+    if net.version == 6 and net.prefixlen >= 96 and net.subnet_of(_MAPPED_V4):
+        return ipaddress.ip_network(
+            f"{net.network_address.ipv4_mapped}/{net.prefixlen - 96}", strict=False
+        )
+    return net
+
+
 def _in_deny_list(ip: str) -> bool:
-    """True when ``ip`` equals or falls inside any deny-list entry (IPv4-mapped normalised)."""
+    """True when ``ip`` equals or falls inside any deny-list entry, IP or CIDR, IPv4 or
+    IPv4-mapped IPv6 form."""
     addr = ipaddress.ip_address(ip)
     for part in parse_forbidden_ips(settings.FORBIDDEN_EGRESS_IPS):
-        net = parse_entry(_normalize(part) or part)
-        if net is None or (net.version == addr.version and addr in net):
+        net = parse_entry(part)
+        if net is None:
             return True  # an unparsable deny entry blocks auto-allow (fail closed)
+        net = _normalize_network(net)
+        if net.version == addr.version and addr in net:
+            return True
+    return False
+
+
+def _in_listed_network(ip: str, raw: str) -> bool:
+    """True when ``ip`` is inside the /16 of a valid IPv4 entry already on the allow-list.
+
+    A typo-only or empty list has no valid /16, so it never matches.
+    """
+    addr = ipaddress.ip_address(ip)
+    for part in parse_forbidden_ips(raw):
+        net = parse_entry(part)
+        if net is None:
+            continue
+        net = _normalize_network(net)
+        if net.version != 4:
+            continue
+        if net.prefixlen > AUTO_SAME_NET_PREFIX:
+            net = net.supernet(new_prefix=AUTO_SAME_NET_PREFIX)
+        if addr in net:
+            return True
     return False
 
 
@@ -283,10 +329,15 @@ def _try_auto_allow(ip: str) -> tuple[Optional[str], str]:
                     session.rollback()
                     _allow_cache, _last_db_raw = (EGRESS_CLOCK(), current), db_raw
                     return "allowed", ""
-                audit = json.loads(
-                    app_settings.get_text(session, app_settings.KEY_IPS_AUTO, for_update=True)
-                    or "[]"
+                if not _in_listed_network(ip, current):
+                    session.rollback()
+                    return None, AUTO_SAME_NET_REASON
+                audit_raw = app_settings.get_text(
+                    session, app_settings.KEY_IPS_AUTO, for_update=True
                 )
+                # Absent row = no auto-adds yet; any other value must parse (an empty string
+                # raises and fails closed instead of resetting the daily limit).
+                audit = [] if audit_raw is None else json.loads(audit_raw)
                 if not isinstance(audit, list):
                     raise ValueError("auto-allow audit is not a list")
                 now = EGRESS_WALL_CLOCK()
