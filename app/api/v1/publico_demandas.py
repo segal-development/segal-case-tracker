@@ -505,11 +505,26 @@ def solicitar_pdf(token: str, demanda_id: int, response: Response, db: Session =
     visible = DemandaPublica.estado_confirmacion != CON_ABOGADO  # no existence leak (as /vista)
     if db.query(DemandaPublica.id).filter(DemandaPublica.id == demanda_id, visible).first() is None:
         raise _invalid()
-    db.query(DemandaPublica).filter(
+    nuevo = [
         DemandaPublica.id == demanda_id,
+        visible,  # verifier issue 4: never mark a causa that just turned con_abogado
         DemandaPublica.pdf_storage_key.is_(None),
         DemandaPublica.pdf_solicitado_at.is_(None),
-    ).update({DemandaPublica.pdf_solicitado_at: datetime.utcnow()}, synchronize_session=False)
+    ]
+    if db.query(DemandaPublica.id).filter(*nuevo).first() is not None:
+        # Verifier issue 1: a bounded number of requests in flight, so a link cannot starve the queue.
+        en_camino = (
+            db.query(func.count(DemandaPublica.id))
+            .filter(DemandaPublica.pdf_solicitado_at.isnot(None), DemandaPublica.pdf_storage_key.is_(None), visible)
+            .scalar()
+        )
+        if en_camino >= settings.PUBLICO_MAX_PDF_PEDIDOS:
+            raise HTTPException(
+                status_code=429, detail="Hay demasiados PDF pedidos en camino. Prueba más tarde.", headers=_HEADERS
+            )
+    db.query(DemandaPublica).filter(*nuevo).update(
+        {DemandaPublica.pdf_solicitado_at: datetime.utcnow()}, synchronize_session=False
+    )
     db.commit()
     d = db.get(DemandaPublica, demanda_id)
     db.refresh(d)

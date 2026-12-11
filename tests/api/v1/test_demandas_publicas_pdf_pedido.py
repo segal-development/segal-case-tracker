@@ -149,3 +149,24 @@ def test_export_items_carry_pdf_estado_and_url_pdf_and_monto_only_when_available
     assert items["C-1-2026"]["monto"] == 1500000
     for rol in ("C-2-2026", "C-3-2026", "C-4-2026"):
         assert (items[rol]["url_pdf"], items[rol]["monto"]) == (None, None)
+
+
+def test_requests_beyond_the_cap_are_429_and_change_nothing(client, db, monkeypatch):
+    """Verifier issue 1: at most PUBLICO_MAX_PDF_PEDIDOS requests in flight, so a link cannot starve the queue."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PUBLICO_MAX_PDF_PEDIDOS", 2, raising=False)
+    a, b, c = (_dem(db, rol=f"C-{i}-2026") for i in (1, 2, 3))
+    assert client.post(_url(a.id)).status_code == 202
+    assert client.post(_url(b.id)).status_code == 202
+    assert client.post(_url(a.id)).status_code == 202  # repeating an in-flight request is still fine
+    r = client.post(_url(c.id))
+    assert r.status_code == 429 and r.json() == {"detail": "Hay demasiados PDF pedidos en camino. Prueba más tarde."}
+    assert _pedido_at(db, c.id) is None
+
+
+def test_request_never_marks_a_con_abogado_causa(client, db):
+    """Verifier issue 4: the UPDATE repeats the con_abogado filter."""
+    d = _dem(db, estado=CON_ABOGADO)
+    assert client.post(_url(d.id)).status_code == 404
+    assert _pedido_at(db, d.id) is None
