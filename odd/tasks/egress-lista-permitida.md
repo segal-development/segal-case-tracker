@@ -18,7 +18,18 @@ Backend: segal-case-tracker, branch `feat/egress-lista-permitida`.
 - **S5 — Remote admin.** `GET /api/v1/admin/estacion/ips-permitidas` → `{ "ips": [...] }`; `PUT` with `{ "ips": [...] }` saves the list. Admin only (others 403). Each entry is validated as an IP or CIDR; an invalid entry → 422 naming it and nothing saved. An empty list is allowed (turns the allow-list off).
 - **S6 — Initial value.** After deploy the parent sets the list to `["186.9.145.83"]` in prod (with Marcelo's OK and a backup).
 
+- **S9 — A new egress IP is allowed automatically (L-auto).** When the station's egress IP is not on the allow-list:
+  - It is added automatically, and `egress_allowed` answers allowed, only when all of these hold:
+    - the IP is not on the deny-list and not inside a deny-listed network (deny-list always wins);
+    - fewer than `EGRESS_AUTO_MAX_POR_DIA` IPs (default 3) were auto-added in the last 24 h;
+    - the IP is a valid public IPv4 (not private, loopback or reserved).
+  - Every auto-add writes the IP into the `estacion_ips_permitidas` setting. An audit record keeps the IP, when and "auto". One Telegram alert per IP: "La estación cambió de IP (<ip>) y la autoricé sola. Si no la reconocés, avisá."
+  - When a condition fails it stays blocked as today, with the existing alert, plus the reason "límite diario de IPs nuevas" when that limit is the cause.
+  - The admin endpoint still allows manual edit and removal.
+
 ## Tasks
+
+- [ ] **T9** — S9 auto-allow of new egress IPs with deny-list precedence, daily limit, Telegram alert, tests.
 
 | ID | Specs | Route | Commit |
 |----|-------|-------|--------|
@@ -30,3 +41,4 @@ Backend: segal-case-tracker, branch `feat/egress-lista-permitida`.
 - **L1 (27/11, Marcelo, verbatim):** "Dale entonces habria que hacer ese cambio entonces" — replying to the proposal: "en vez de una lista de IPs prohibidas, una lista de permitidas (solo el 5G). Así, si la estación cambia de red por cualquier motivo, se frena sola."
 - **L3 (decision, parent):** `goals.value` is Integer-only, so the allow-list gets a new text settings table (migration 093, `get_text`/`set_text`), stored as one comma-separated value under `estacion_ips_permitidas`. A DB read error falls back to env and is logged. Deploy needs a Cloud SQL backup first (migration).
 - **L2 (evidence):** from 27/11 04:00 Chile all PJUD requests left from 181.42.38.231 (AS27651 Entel Chile fixed, same AS as the blocked office IP 186.10.251.189) instead of the 5G 186.9.145.83 (AS27925 Entel PCS). The deny-list let it through.
+- **L-auto (11/12, Marcelo):** the 5G changed IP again (186.9.147.117) and tracking stopped from about 04:00 to 15:00. Marcelo said "si" to letting the station authorize a new IP by itself with a Telegram alert.
