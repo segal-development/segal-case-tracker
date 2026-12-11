@@ -7,12 +7,20 @@ Optionally an ALLOW-LIST (DB setting ``estacion_ips_permitidas``, fallback env
 ``ALLOWED_EGRESS_IPS``; IPs or CIDRs) restricts scraping to those networks; the
 deny-list still wins. Both empty = guard off. It FAILS CLOSED: if the IP cannot be determined, scraping is not allowed.
 
+AUTO-ALLOW (S9): a new egress IP outside the allow-list is appended to it by the guard itself
+(audit in ``estacion_ips_auto``, one Telegram alert per IP) only when it is a public IPv4, not
+inside the deny-list, and fewer than ``EGRESS_AUTO_MAX_POR_DIA`` IPs were auto-added in the last
+24 h. Any failure while adding keeps the IP blocked (fail closed).
+
 Lookups are blocking (httpx); call from async code through ``asyncio.to_thread``.
 """
 
 import ipaddress
+import json
 import logging
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 import httpx
@@ -33,6 +41,20 @@ ALERT_REPEAT_SECONDS = 60 * 60
 
 #: Monotonic clock for the cache and the alert throttle; monkeypatch in tests.
 EGRESS_CLOCK: Callable[[], float] = time.monotonic
+#: Wall clock (epoch seconds) for the auto-allow audit and its 24 h window; monkeypatch in tests.
+EGRESS_WALL_CLOCK: Callable[[], float] = time.time
+
+#: Window of the auto-allow daily limit.
+AUTO_WINDOW_SECONDS = 24 * 60 * 60
+#: Appended to the not-allowed alert when the daily auto-allow limit is the cause.
+AUTO_LIMIT_REASON = "límite diario de IPs nuevas"
+#: Appended to the not-allowed alert when the IP is outside every /16 already on the list.
+AUTO_SAME_NET_REASON = "la IP no es de la misma red de las ya autorizadas"
+#: Auto-allow only inside a /16 already on the allow-list (the 5G/phone carrier ranges).
+AUTO_SAME_NET_PREFIX = 16
+
+#: Serialises auto-adds inside this process (the scheduler calls the guard from threads).
+_auto_lock = threading.Lock()
 
 _IP_ECHO_URLS = ("https://api.ipify.org", "https://ifconfig.me/ip")
 
@@ -174,23 +196,25 @@ def _alert(text: str) -> None:
         logger.warning("Egress guard alert could not be sent")
 
 
-def _track(allowed: bool, ip: Optional[str], reason: str = "") -> None:
+def _track(allowed: bool, ip: Optional[str], reason: str = "", detail: str = "") -> None:
     global _blocked, _last_alert_at
     now = EGRESS_CLOCK()
     if allowed:
         if _blocked:
             _blocked = False
             _last_alert_at = None
-            _alert(f"El worker volvió a una red permitida (IP {ip}).")
+            if reason != "auto_allowed":  # the auto-allow alert already says where we are
+                _alert(f"El worker volvió a una red permitida (IP {ip}).")
         return
     due = _last_alert_at is None or now - _last_alert_at >= ALERT_REPEAT_SECONDS
     _blocked = True
     if due:
         _last_alert_at = now
         if ip and reason == "not_allowed":
-            _alert(
-                f"El worker se detuvo: la IP {ip} no está en la lista de redes permitidas."
-            )
+            text = f"El worker se detuvo: la IP {ip} no está en la lista de redes permitidas."
+            if detail:
+                text += f" Motivo: {detail}."
+            _alert(text)
         elif ip:
             _alert(
                 "El worker se detuvo: está saliendo a internet por una red no "
@@ -209,6 +233,146 @@ def _in_allow_list(ip: str, raw: str) -> bool:
     return any(addr in net for net in parse_allowed_networks(raw) if net.version == addr.version)
 
 
+def _is_public_ipv4(ip: str) -> bool:
+    addr = ipaddress.ip_address(ip)
+    return (
+        addr.version == 4
+        and addr.is_global
+        and not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_reserved
+            or addr.is_multicast
+        )
+    )
+
+
+_MAPPED_V4 = ipaddress.ip_network("::ffff:0:0/96")
+
+
+def _normalize_network(net):
+    """IPv4-mapped IPv6 network (``::ffff:a.b.c.d/96+n``) -> IPv4 network ``a.b.c.d/n``."""
+    if net.version == 6 and net.prefixlen >= 96 and net.subnet_of(_MAPPED_V4):
+        return ipaddress.ip_network(
+            f"{net.network_address.ipv4_mapped}/{net.prefixlen - 96}", strict=False
+        )
+    return net
+
+
+def _in_deny_list(ip: str) -> bool:
+    """True when ``ip`` equals or falls inside any deny-list entry, IP or CIDR, IPv4 or
+    IPv4-mapped IPv6 form."""
+    addr = ipaddress.ip_address(ip)
+    for part in parse_forbidden_ips(settings.FORBIDDEN_EGRESS_IPS):
+        net = parse_entry(part)
+        if net is None:
+            return True  # an unparsable deny entry blocks auto-allow (fail closed)
+        net = _normalize_network(net)
+        if net.version == addr.version and addr in net:
+            return True
+    return False
+
+
+def _in_listed_network(ip: str, raw: str) -> bool:
+    """True when ``ip`` is inside the /16 of a valid IPv4 entry already on the allow-list.
+
+    A typo-only or empty list has no valid /16, so it never matches.
+    """
+    addr = ipaddress.ip_address(ip)
+    for part in parse_forbidden_ips(raw):
+        net = parse_entry(part)
+        if net is None:
+            continue
+        net = _normalize_network(net)
+        if net.version != 4:
+            continue
+        if net.prefixlen > AUTO_SAME_NET_PREFIX:
+            net = net.supernet(new_prefix=AUTO_SAME_NET_PREFIX)
+        if addr in net:
+            return True
+    return False
+
+
+def _recent_auto_adds(audit: list, now: float) -> int:
+    count = 0
+    for entry in audit:
+        at = datetime.fromisoformat(entry["at"]).timestamp()
+        if now - at < AUTO_WINDOW_SECONDS:
+            count += 1
+    return count
+
+
+def _try_auto_allow(ip: str) -> tuple[Optional[str], str]:
+    """Append ``ip`` to the DB allow-list if S9 lets it. Never raises.
+
+    Returns ``(reason, detail)``: reason ``"auto_allowed"`` (added now, alert sent),
+    ``"allowed"`` (another job already added it: no write, no alert) or None (stays blocked;
+    ``detail`` is the alert suffix, e.g. the daily limit).
+    """
+    global _allow_cache, _last_db_raw
+    try:
+        if _in_deny_list(ip) or not _is_public_ipv4(ip):
+            return None, ""
+        limit = settings.EGRESS_AUTO_MAX_POR_DIA
+        if limit <= 0:
+            return None, ""
+        with _auto_lock:
+            session = _session_factory()
+            try:
+                # Re-read under the lock (and the row lock): idempotent check-then-append.
+                db_raw = app_settings.get_text(
+                    session, app_settings.KEY_IPS_PERMITIDAS, for_update=True
+                )
+                current = db_raw if db_raw is not None else (settings.ALLOWED_EGRESS_IPS or "")
+                if _in_allow_list(ip, current):
+                    session.rollback()
+                    _allow_cache, _last_db_raw = (EGRESS_CLOCK(), current), db_raw
+                    return "allowed", ""
+                if not _in_listed_network(ip, current):
+                    session.rollback()
+                    return None, AUTO_SAME_NET_REASON
+                audit_raw = app_settings.get_text(
+                    session, app_settings.KEY_IPS_AUTO, for_update=True
+                )
+                # Absent row = no auto-adds yet; any other value must parse (an empty string
+                # raises and fails closed instead of resetting the daily limit).
+                audit = [] if audit_raw is None else json.loads(audit_raw)
+                if not isinstance(audit, list):
+                    raise ValueError("auto-allow audit is not a list")
+                now = EGRESS_WALL_CLOCK()
+                if _recent_auto_adds(audit, now) >= limit:
+                    session.rollback()
+                    return None, AUTO_LIMIT_REASON
+                entries = [p.strip() for p in current.split(",") if p.strip()]
+                new_raw = ",".join([*entries, ip])
+                audit.append(
+                    {
+                        "ip": ip,
+                        "at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                        "via": "auto",
+                    }
+                )
+                app_settings.set_text(session, app_settings.KEY_IPS_PERMITIDAS, new_raw)
+                app_settings.set_text(session, app_settings.KEY_IPS_AUTO, json.dumps(audit))
+                session.commit()
+            except Exception:
+                try:
+                    session.rollback()
+                except Exception:  # noqa: BLE001 — the original error is what matters
+                    pass
+                raise
+            finally:
+                session.close()
+            _allow_cache, _last_db_raw = (EGRESS_CLOCK(), new_raw), new_raw
+    except Exception as exc:  # noqa: BLE001 — fail closed, never raise into the scheduler
+        logger.warning("Egress guard: auto-allow failed (%s); staying blocked", type(exc).__name__)
+        return None, ""
+    logger.warning("Egress guard: egress IP %s auto-added to the allow-list", ip)
+    _alert(f"La estación cambió de IP ({ip}) y la autoricé sola. Si no la reconocés, avisá.")
+    return "auto_allowed", ""
+
+
 def egress_allowed() -> tuple[bool, Optional[str], str]:
     """Fresh check -> (allowed, ip, reason). Guard off => (True, None, "off")."""
     global _cache
@@ -218,6 +382,7 @@ def egress_allowed() -> tuple[bool, Optional[str], str]:
     if not forbidden and not allow_configured:
         return True, None, "off"
     ip = current_egress_ip()
+    detail = ""
     if ip is None:
         result = (False, None, "unknown")
         logger.warning("Egress guard: egress IP unknown; failing closed")
@@ -225,13 +390,17 @@ def egress_allowed() -> tuple[bool, Optional[str], str]:
         result = (False, ip, "forbidden")
         logger.warning("Egress guard: egress IP %s is forbidden", ip)
     elif allow_configured and not _in_allow_list(ip, allow_raw):
-        result = (False, ip, "not_allowed")
-        logger.warning("Egress guard: egress IP %s is not in the allow-list", ip)
+        auto, detail = _try_auto_allow(ip)
+        if auto is not None:
+            result = (True, ip, auto)
+        else:
+            result = (False, ip, "not_allowed")
+            logger.warning("Egress guard: egress IP %s is not in the allow-list", ip)
     else:
         result = (True, ip, "allowed")
         logger.info("Egress guard: egress IP %s allowed", ip)
     _cache = (EGRESS_CLOCK(), result)
-    _track(result[0], ip, result[2])
+    _track(result[0], ip, result[2], detail)
     return result
 
 

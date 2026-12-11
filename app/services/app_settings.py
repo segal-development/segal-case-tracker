@@ -39,6 +39,10 @@ KEY_REINICIO_HECHO = "estacion_reinicio_hecho_at"
 #: Read by app/services/egress_guard.py, written by the admin endpoint.
 KEY_IPS_PERMITIDAS = "estacion_ips_permitidas"
 
+#: Audit trail of IPs the egress guard added to the allow-list by itself (S9): JSON list of
+#: ``{"ip", "at" (ISO-8601 UTC), "via": "auto"}``. Written only by app/services/egress_guard.py.
+KEY_IPS_AUTO = "estacion_ips_auto"
+
 #: 1 = the public demandas Excel export fills the two RUT columns (S24.1); absent/0 = empty. Default OFF
 #: until Carla confirms the data use. Never affects the screen endpoints (they never return RUTs).
 KEY_DEMANDAS_RUT_EN_EXCEL = "demandas_publicas_rut_en_excel"
@@ -66,8 +70,14 @@ def set_int(db: Session, key: str, value: int) -> None:
     db.flush()
 
 
-def get_text(db: Session, key: str, default: Optional[str] = None) -> Optional[str]:
-    row = db.query(AppTextSetting).filter_by(key=key).first()
+def get_text(
+    db: Session, key: str, default: Optional[str] = None, for_update: bool = False
+) -> Optional[str]:
+    """Text value or ``default``; ``for_update`` row-locks it until the caller's transaction ends."""
+    query = db.query(AppTextSetting).filter_by(key=key)
+    if for_update:
+        query = query.with_for_update()
+    row = query.first()
     return row.value if row is not None and isinstance(row.value, str) else default
 
 
