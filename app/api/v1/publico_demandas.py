@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db
 from app.config import settings
 from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica, BusquedaPublicaDemanda
-from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica
+from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica, pdf_estado
 from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkToken
 from app.models.tribunal_publico import TribunalPublico
 from app.services import app_settings, storage_service
@@ -143,6 +143,7 @@ def listar_demandas(
                 "vista": d.vista_at is not None,
                 "nueva": creada_at is not None and d.encontrada_at is not None and d.encontrada_at >= creada_at,
                 "estado_confirmacion": d.estado_confirmacion,
+                "pdf_estado": pdf_estado(d),  # S29.4
             }
             for d in rows
         ],
@@ -425,6 +426,7 @@ def exportar_demandas(
                 "url_pdf": f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pdf_storage_key else None,
                 "monto": d.monto,
                 "estado_confirmacion": d.estado_confirmacion,
+                "pdf_estado": pdf_estado(d),  # S29.4
             }
             for d in rows
         ]
@@ -486,7 +488,32 @@ def detalle_demanda(token: str, demanda_id: int, response: Response, db: Session
         "texto_demanda": de.limpiar_texto(d.texto_demanda),
         "vista": d.vista_at is not None,
         "estado_confirmacion": d.estado_confirmacion,
+        "pdf_estado": pdf_estado(d),  # S29.4
     }
+
+
+@router.post("/demandas/{token}/{demanda_id}/pdf/solicitar", status_code=202)
+def solicitar_pdf(token: str, demanda_id: int, response: Response, db: Session = Depends(get_db)):
+    """S29.2: request the demand PDF; the station reads requested PDFs first (S29.3).
+
+    Sets ``pdf_solicitado_at`` only while no PDF is stored nor marked and no request is pending, so it
+    is idempotent and the first request keeps its place in the queue. 202 ``{pdf_estado}``. A bad
+    link, an unknown id or a ``con_abogado`` causa → 404 "Link no válido.".
+    """
+    _no_index(response)
+    _validate_token(db, token)
+    visible = DemandaPublica.estado_confirmacion != CON_ABOGADO  # no existence leak (as /vista)
+    if db.query(DemandaPublica.id).filter(DemandaPublica.id == demanda_id, visible).first() is None:
+        raise _invalid()
+    db.query(DemandaPublica).filter(
+        DemandaPublica.id == demanda_id,
+        DemandaPublica.pdf_storage_key.is_(None),
+        DemandaPublica.pdf_solicitado_at.is_(None),
+    ).update({DemandaPublica.pdf_solicitado_at: datetime.utcnow()}, synchronize_session=False)
+    db.commit()
+    d = db.get(DemandaPublica, demanda_id)
+    db.refresh(d)
+    return {"pdf_estado": pdf_estado(d)}
 
 
 @router.post("/demandas/{token}/{demanda_id}/vista", status_code=204)

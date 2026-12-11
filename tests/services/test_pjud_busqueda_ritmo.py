@@ -129,9 +129,12 @@ async def test_hourly_cap_stops_the_run_and_pauses_until_next_hour(db, monkeypat
 
 @pytest.mark.asyncio
 async def test_hourly_cap_counts_modals_and_pdfs(db, monkeypatch):
+    from tests.services.test_pjud_busqueda_fecha import pedir_pdfs
+
     b, trs = _b(db, 1)
     drv = FakeDriver(tribunales=trs)
     await _run(db, drv, b, [], ahora=datetime(2026, 11, 27, 11, 0))  # listed in the previous hour
+    pedir_pdfs(db)  # S29.3: a PDF is read only when requested
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 3)
     r = await _confirmar(db, drv, [])
     # search + C-1001 (con abogado: no PDF) + C-1002 and its PDF (counted, never blocking a paid modal)

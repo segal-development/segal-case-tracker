@@ -146,7 +146,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 ## Tasks
 
-- [ ] **T29a** — S29.1–S29.4 backend: migration 103, confirmation without the PDF, request endpoint, queue order, pdf_estado, tests.
+- [x] **T29a** — S29.1–S29.4 backend: migration 103, confirmation without the PDF, request endpoint, queue order, pdf_estado, tests.
 - [ ] **T29b** — S29.5 front: Traer PDF / PDF en camino / Ver PDF, card count, tests.
 
 - [x] **T28a** — S28.1, S28.2, S28.3 (backend fields), S28.5: backend two-phase search, confirmation queue with priorities, pace fix. Migration, service, API, tests.
@@ -340,3 +340,28 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
     - That this was search #5's actual cause: station logs were not read.
     - How PJUD answers an expired detalle token.
     - A possible additional factor: on 09/12, 11/15 overnight syncs were cut by the 45-min limit (estacion-resiliencia L9), which trips `seguimiento_fallando` and skips the search entirely.
+- **L30 (11/12, T29a built; backend only, not deployed):**
+  - **Migration 103:** `pjud_demandas_publicas.pdf_solicitado_at` (timestamp, nullable, naive UTC). Existing rows stay NULL.
+  - **`pdf_estado`** (`app.models.demanda_publica.pdf_estado`), checked in this order:
+    - a stored key → "disponible";
+    - `""` → "no_disponible";
+    - `pdf_solicitado_at` set → "pedido";
+    - otherwise null.
+  - **Request endpoint:**
+    - It writes `pdf_solicitado_at` only while the key is NULL and no request is pending. The first request keeps its place in the queue.
+    - A `""` row is not queued again: the endpoint answers 202 "no_disponible".
+    - A `por_confirmar` causa can be requested. The station confirms it and then reads its PDF. If it turns out `con_abogado`, the request is cleared.
+  - **Queue:**
+    - Requested PDFs come first, ordered by `pdf_solicitado_at` then id. After them comes the S28.3 order.
+    - A confirmed row lacking only its PDF is no longer work. A row lacking RUTs is completed by its modal only.
+  - **One retry of an unreadable PDF:**
+    - It is tracked in the run counters (`pdf_ilegibles`, by demanda id), so no extra column is needed.
+    - On the 2nd unreadable read the row is marked `""` and the request is cleared.
+    - An upload failure keeps the request and counts as a run failure.
+  - **Scheduler unchanged:** requests run inside `confirmar_pendientes`, behind the same tracking-health gate.
+    - Like the confirmation, they wait while a search still has listing work.
+    - A requested causa whose tribunal is missing from the catalogue stays "pedido", skipped like the confirmation.
+- **L24 (04/12 17:17, Marcelo):** "puedes mejorar esto datepicker por los de shadcn" (screenshot of the native date input in Consultar al Poder Judicial). Recorded late; the original insertion anchor did not match.
+- **L25 (07/12, Marcelo):** About 205 of 721 rows had no RUT, and the URL PDF did not open. Marcelo: "Me gustaria guardar el PDF en nuestra nube.. pero va a ocupar espacio innecesario". Chose private storage with 90-day automatic deletion, and "Excel completo, unas 18 a 20 horas" over speed. Recorded late.
+- **L26 (09/12, Marcelo):** Search #5 (all of January 2026, 230 tribunals) cannot fit the agreed 14–16 h, because it needs about 20k modals. Marcelo: "la idea es poder refactorizar y mejorar esto de la busqueda". Chose to list first (the whole month in about 3 h) and to confirm sin abogado in the background with priorities: "Si dale con esta mejora". Recorded late.
+- **L29 (11/12, Marcelo):** Search #5 had 772 confirmed and 4,047 por confirmar. Confirmation costs 2 actions per causa and pauses while tracking is cut. Marcelo chose "Confirmar sin PDF + botón Traer PDF". Recorded late.

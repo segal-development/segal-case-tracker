@@ -143,6 +143,27 @@ async def _proc(db, driver, b, hoy=HOY):
     return {**r, "tope": bool(c.get("tope")), "confirmacion": c}
 
 
+PEDIDO_AT = datetime(2026, 11, 27, 10, 0)
+
+
+def pedir_pdfs(db, at=PEDIDO_AT):
+    """S29.2: request the PDF of every visible row without one, as the page's "Traer PDF" does."""
+    for d in db.query(DemandaPublica).filter(DemandaPublica.pdf_storage_key.is_(None),
+                                             DemandaPublica.estado_confirmacion != CON_ABOGADO):
+        d.pdf_solicitado_at = at
+    db.commit()
+
+
+async def _proc_con_pdf(db, driver, b, hoy=HOY, ahora=None):
+    """S29.3: the listing, every candidate's PDF requested, then the queue (modal + PDF right after it)."""
+    r = await svc.procesar_busqueda(db, driver, b, hoy=hoy, ahora=ahora)
+    _catalogo_de(db, driver)
+    pedir_pdfs(db)
+    c = await svc.confirmar_pendientes(db, driver, hoy=hoy, ahora=ahora)
+    db.refresh(b)
+    return {**r, "tope": bool(c.get("tope")), "confirmacion": c}
+
+
 def _roles(db):
     """Causas shown on the page: every state but ``con_abogado``."""
     return sorted(r.rol for r in db.query(DemandaPublica).filter(DemandaPublica.estado_confirmacion != CON_ABOGADO))
@@ -198,7 +219,7 @@ async def test_todos_with_empty_catalogue_is_fallida(db):
 
 @pytest.mark.asyncio
 async def test_stored_fields_pdf_text_and_no_rut(db):
-    await _proc(db, FakeDriver(), _busq(db))
+    await _proc_con_pdf(db, FakeDriver(), _busq(db))  # S29.3: the text comes from a requested PDF
     d = db.query(DemandaPublica).filter_by(rol="C-1002-2026").one()
     assert d.tribunal == TRIB
     assert d.caratulado == "BANCO EJEMPLO S.A./FICTICIA TRES"

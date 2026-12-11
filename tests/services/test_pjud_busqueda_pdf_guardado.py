@@ -1,9 +1,10 @@
-"""S27.1 + S27.4: the demand PDF is read right after its modal, stored privately, and backfilled.
+"""S27 storage code, reached through S29.3: a requested demand PDF is read right after its modal.
 
 The PJUD token of a demand PDF expires 1 hour after it is issued (L25), so the PDF is read with
 the token of the modal just opened and uploaded through the storage service under
 ``demandas-publicas/<id>.pdf``. Marker for "done, never retried": ``pdf_storage_key = ""``
-(PJUD no longer returns the causa, or its PDF stayed unreadable after its one retry).
+(PJUD no longer returns the causa, or its PDF stayed unreadable after its one retry). S29.1: only a
+requested PDF is read (``pedir_pdfs`` / ``pdf_solicitado_at``); the confirmation alone never reads it.
 """
 
 import logging
@@ -23,9 +24,11 @@ from tests.services.test_pjud_busqueda_fecha import (  # noqa: F401
     D,
     FakeAlmacen,
     FakeDriver,
+    PEDIDO_AT,
     H,
     almacen,
     almacen_en_memoria,
+    pedir_pdfs,
 )
 
 AHORA = datetime(2026, 11, 27, 12, 30)  # 09:30 Chile
@@ -81,10 +84,11 @@ def _catalogo(db):
 
 
 async def _proc(db, drv, b=None, ahora=AHORA):
-    """S28: the listing, then the confirmation queue (modal + PDF at once), as one station run."""
+    """S29.3: the listing, every candidate's PDF requested, then the queue (modal + PDF at once)."""
     b = b or _busq(db)
     await svc.procesar_busqueda(db, drv, b, hoy=HOY, ahora=ahora)
     _catalogo(db)
+    pedir_pdfs(db)
     await svc.confirmar_pendientes(db, drv, hoy=HOY, ahora=ahora)
     db.refresh(b)
 
@@ -141,6 +145,7 @@ async def test_unreadable_pdf_in_the_search_saves_the_causa_without_pdf(db, pdf)
     assert d.partes_rut and almacen().objetos == {}
     assert d.estado_confirmacion == "confirmada_sin_abogado"  # confirmed before its PDF
     assert (b.estado, b.encontradas) == ("lista", 2)
+    assert d.pdf_solicitado_at == PEDIDO_AT  # S29.3: the request is kept for its one retry
     assert svc.hay_por_confirmar(db) is True  # the queue retries the PDF once
 
 
@@ -169,23 +174,28 @@ async def test_pjud_block_on_the_inline_pdf_propagates_and_keeps_the_causa(db):
 
 
 # --- S27.4 backfill: re-open + PDF at once -----------------------------------------------------------
-def _fila(db, rol, *, partes: "bool | list | None" = True, clave=None, texto=None, fecha=D25, tribunal=TRIB, token=None):
+def _fila(db, rol, *, partes: "bool | list | None" = True, clave=None, texto=None, fecha=D25, tribunal=TRIB, token=None,
+          pedido=True):
+    """A saved causa; ``pedido`` (S29.3): its PDF was requested, so a missing PDF is queue work."""
     d = DemandaPublica(rol=rol, tribunal=tribunal, caratulado="x", fecha_ingreso=fecha, litigantes=[],
                        partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}] if partes is True else partes,
-                       pdf_storage_key=clave, texto_demanda=texto, pjud_doc_token=token)
+                       pdf_storage_key=clave, texto_demanda=texto, pjud_doc_token=token,
+                       pdf_solicitado_at=PEDIDO_AT if pedido else None)
     db.add(d)
     db.commit()
     return d
 
 
 @pytest.mark.asyncio
-async def test_pending_is_rows_without_ruts_or_pdf_that_are_not_marked(db):
+async def test_pending_is_rows_without_ruts_or_a_requested_pdf_that_are_not_marked(db):
+    """S29.1/S29.3 (was ``..._without_ruts_or_pdf_...``): a missing PDF is work only once requested."""
     _catalogo(db)
-    _fila(db, "C-1002-2026", partes=None, clave="demandas-publicas/x.pdf")  # lacks RUTs
-    _fila(db, "C-1003-2026", clave=None)  # lacks the PDF
+    _fila(db, "C-1002-2026", partes=None, clave="demandas-publicas/x.pdf", pedido=False)  # lacks RUTs
+    _fila(db, "C-1003-2026", clave=None)  # lacks the PDF, requested
     _fila(db, "C-1004-2026", clave="")  # marked: never retried
-    _fila(db, "C-1001-2026", partes=[], clave=None)  # T24 mark: PJUD no longer returned it
+    _fila(db, "C-1001-2026", partes=[], clave=None, pedido=False)  # T24 mark: PJUD no longer returned it
     _fila(db, "C-1005-2026", clave="demandas-publicas/y.pdf")  # complete
+    _fila(db, "C-1006-2026", clave=None, pedido=False)  # lacks only the PDF, not requested: not work
     drv = Registro()
     await _bf(db, drv)
     assert sorted(drv.modales_abiertos) == ["C-1002-2026", "C-1003-2026"]

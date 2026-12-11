@@ -69,6 +69,7 @@ def test_item_fields_and_texto_included(client, db, link):
         "rut_demandado": "", "nombre_demandado": "", "rut_demandante": "", "nombre_demandante": "",
         "url_pdf": None, "monto": None,
         "estado_confirmacion": "confirmada_sin_abogado",  # S28.4
+        "pdf_estado": None,  # S29.4: not requested
     }
 
 
