@@ -137,7 +137,17 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **S28.4 Screen.** Each result shows "Confirmada sin abogado" or "Por confirmar". A filter `estado_confirmacion` (todas / confirmadas / por confirmar), counts per state on the card, and the Excel gains a column `Estado` with the same wording. Causas `con_abogado` never appear.
   - **S28.5 Pace bug.** On 09/12, search #5 advanced at about 10 actions/hour instead of 90. Find the cause and fix it (scheduler gating, overlap with tracking, or pauses). Pace must reach the configured budget when tracking is healthy.
 
+- **S29 — Confirm without the PDF; PDF on request** (L29). Supersedes S27.1/S28.2 for the PDF part.
+  - **S29.1** The confirmation opens each causa once (the modal) and does NOT read the PDF. It stores parties with RUT, the token and procedimiento/materia when the modal shows them. texto, structure, monto and pdf_storage_key stay empty. One PJUD action per causa instead of two.
+  - **S29.2** Request a PDF: `POST /api/v1/publico/demandas/{token}/{demanda_id}/pdf/solicitar`. Same secret-link check and headers, 404 "Link no válido." for a bad link, an unknown id or a con_abogado causa. It sets `pdf_solicitado_at` (new column, migration 103) when no PDF is stored yet, is idempotent, and answers 202 with `{pdf_estado}`.
+  - **S29.3** Queue order: requested PDFs first, oldest request first. For each one the station searches tribunal+day, opens the modal and reads + stores the PDF right away (S27 code), then parses text, structure and monto. Next comes the confirmation of por_confirmar causas (S28 priorities). Both run inside the hourly budget and the tracking-health gate. An unreadable PDF is marked `""` after its one retry, and the request is cleared.
+  - **S29.4** Each item carries `pdf_estado`: "disponible" (stored), "pedido" (requested, not yet stored), "no_disponible" (marked unreadable) or null (not requested). The export's URL PDF and Monto stay filled only when available.
+  - **S29.5** Screen: a confirmed causa without a PDF shows a "Traer PDF" button. After a click it reads "PDF en camino", and "Ver PDF" once it is available. A small line on the card: "PDF pedidos en camino: N".
+
 ## Tasks
+
+- [ ] **T29a** — S29.1–S29.4 backend: migration 103, confirmation without the PDF, request endpoint, queue order, pdf_estado, tests.
+- [ ] **T29b** — S29.5 front: Traer PDF / PDF en camino / Ver PDF, card count, tests.
 
 - [x] **T28a** — S28.1, S28.2, S28.3 (backend fields), S28.5: backend two-phase search, confirmation queue with priorities, pace fix. Migration, service, API, tests.
 - [ ] **T28b** — S28.3 (screen), S28.4: front state labels, filter, counts, priority fields, Excel column.
