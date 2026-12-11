@@ -170,3 +170,24 @@ def test_busqueda_object_has_pausa_hasta(client, db, link):
 def test_pausa_hasta_null_when_not_paused(client, db, link):
     _busq(db, estado="en_curso")
     assert client.get(f"{BASE}{TOKEN}/busquedas/actual").json()["pausa_hasta"] is None
+
+
+def test_export_respects_the_screen_filters(client, db, link):
+    """L31: the Excel downloads exactly what the screen shows (fechas, texto, nuevas/vistas)."""
+    b = _busq(db)
+    _dem(db, "C-1-2026", b, fecha=date(2026, 1, 5), tribunal="1º Juzgado Civil de Santiago")
+    _dem(db, "C-2-2026", b, fecha=date(2026, 1, 6), tribunal="Juzgado de Arica")
+    vista = _dem(db, "C-3-2026", b, fecha=date(2026, 1, 5), tribunal="Juzgado de Arica")
+    vista.vista_at = datetime(2026, 12, 1)
+    db.commit()
+
+    def roles(qs):
+        r = client.get(f"{BASE}{TOKEN}/export?busqueda_id={b.id}&{qs}")
+        assert r.status_code == 200
+        return sorted(i["rol"] for i in r.json()["items"])
+
+    assert roles("desde=2026-01-05&hasta=2026-01-05") == ["C-1-2026", "C-3-2026"]
+    assert roles("q=arica") == ["C-2-2026", "C-3-2026"]
+    assert roles("estado=nuevas") == ["C-1-2026", "C-2-2026"]
+    assert roles("estado=vistas") == ["C-3-2026"]
+    assert roles("desde=2026-01-05&hasta=2026-01-05&q=arica") == ["C-3-2026"]
