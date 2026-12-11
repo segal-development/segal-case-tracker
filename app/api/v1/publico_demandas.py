@@ -77,6 +77,24 @@ def _validate_token(db: Session, token: str) -> PublicLinkToken:
     return row
 
 
+def _filtrar_pantalla(query, desde: date | None, hasta: date | None, q: str | None):
+    """Screen filters shared by the list and the Excel export: fecha de ingreso range and text."""
+    if desde is not None:
+        query = query.filter(DemandaPublica.fecha_ingreso >= desde)
+    if hasta is not None:
+        query = query.filter(DemandaPublica.fecha_ingreso <= hasta)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                DemandaPublica.rol.ilike(like),
+                DemandaPublica.caratulado.ilike(like),
+                DemandaPublica.tribunal.ilike(like),
+            )
+        )
+    return query
+
+
 @router.get("/demandas/{token}")
 def listar_demandas(
     token: str,
@@ -100,19 +118,7 @@ def listar_demandas(
                 db.query(BusquedaPublicaDemanda.demanda_id).filter(BusquedaPublicaDemanda.busqueda_id == busqueda_id)
             )
         )
-    if desde is not None:
-        query = query.filter(DemandaPublica.fecha_ingreso >= desde)
-    if hasta is not None:
-        query = query.filter(DemandaPublica.fecha_ingreso <= hasta)
-    if q and q.strip():
-        like = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                DemandaPublica.rol.ilike(like),
-                DemandaPublica.caratulado.ilike(like),
-                DemandaPublica.tribunal.ilike(like),
-            )
-        )
+    query = _filtrar_pantalla(query, desde, hasta, q)
     creada_at = None
     if busqueda_id is not None:
         creada_at = db.query(BusquedaPublica.creada_at).filter(BusquedaPublica.id == busqueda_id).scalar()
@@ -393,6 +399,10 @@ def exportar_demandas(
     response: Response,
     busqueda_id: int = Query(...),
     estado_confirmacion: EstadoConfirmacion | None = Query(None),
+    desde: date | None = Query(None),
+    hasta: date | None = Query(None),
+    q: str | None = Query(None),
+    estado: Literal["nuevas", "vistas"] | None = Query(None),
     db: Session = Depends(get_db),
 ):
     _no_index(response)
@@ -403,13 +413,18 @@ def exportar_demandas(
     creada = creada_at[0]
     con_rut = app_settings.get_int(db, app_settings.KEY_DEMANDAS_RUT_EN_EXCEL, 0) == 1
     base = (settings.PUBLICO_API_BASE_URL or str(request.base_url)).rstrip("/")
-    rows = (
+    # L31: the Excel downloads exactly what the screen shows (same filters as the list).
+    query = _filtrar_pantalla(
         _visibles(db.query(DemandaPublica), estado_confirmacion)
         .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
-        .filter(BusquedaPublicaDemanda.busqueda_id == busqueda_id)
-        .order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.rol)
-        .all()
+        .filter(BusquedaPublicaDemanda.busqueda_id == busqueda_id),
+        desde, hasta, q,
     )
+    if estado == "nuevas":
+        query = query.filter(DemandaPublica.vista_at.is_(None))
+    elif estado == "vistas":
+        query = query.filter(DemandaPublica.vista_at.isnot(None))
+    rows = query.order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.rol).all()
     return {
         "items": [
             {
