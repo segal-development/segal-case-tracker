@@ -285,6 +285,9 @@ class Settings(BaseSettings):
     # Comma-separated IPs/CIDRs the worker may scrape PJUD from (the 5G modem). Fallback of the
     # DB setting ``estacion_ips_permitidas``. Empty (and no DB value) = allow-list off.
     ALLOWED_EGRESS_IPS: str = ""
+    # Max new public IPv4 egress IPs the guard may add to the allow-list by itself in 24 h (S9,
+    # Telegram alert per IP). 0 = auto-allow off. The deny-list always wins.
+    EGRESS_AUTO_MAX_POR_DIA: int = 3
     # Resolve the PJUD host ourselves (direct UDP query) and pass Chromium
     # --host-resolver-rules=MAP, so the browser never calls the macOS system
     # resolver for it. See app/scrapper/pjud/dns_resolver.py for the evidence:

@@ -24,6 +24,8 @@ def _iso(monkeypatch, db):
     eg.reset_state()
     monkeypatch.setattr(settings, "FORBIDDEN_EGRESS_IPS", "")
     monkeypatch.setattr(settings, "ALLOWED_EGRESS_IPS", "", raising=False)
+    # S1-S4 pin the manual list; auto-allow (S9) is covered in test_egress_guard_auto.py.
+    monkeypatch.setattr(settings, "EGRESS_AUTO_MAX_POR_DIA", 0)
     clock = Clock()
     clock.t = 1000.0
     monkeypatch.setattr(eg, "EGRESS_CLOCK", clock)

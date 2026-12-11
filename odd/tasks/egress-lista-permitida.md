@@ -29,7 +29,7 @@ Backend: segal-case-tracker, branch `feat/egress-lista-permitida`.
 
 ## Tasks
 
-- [ ] **T9** — S9 auto-allow of new egress IPs with deny-list precedence, daily limit, Telegram alert, tests.
+- [x] **T9** — S9 auto-allow of new egress IPs with deny-list precedence, daily limit, Telegram alert, tests.
 
 | ID | Specs | Route | Commit |
 |----|-------|-------|--------|
