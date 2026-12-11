@@ -1,9 +1,9 @@
 """S28: list first, confirm later.
 
 S28.1 the listing saves every C row as a ``por_confirmar`` candidate (no modal) and the search is
-``lista`` once every tribunal is listed. S28.2 one confirmation queue opens the modal and reads the
-PDF at once: ``confirmada_sin_abogado`` / ``con_abogado`` / "no disponible" (never retried); legacy
-rows lacking RUT/PDF are the same queue. S28.3 priority tribunals/demandantes first, then newest.
+``lista`` once every tribunal is listed. S28.2 one confirmation queue opens the modal (S29.1: never the
+PDF): ``confirmada_sin_abogado`` / ``con_abogado`` / "no disponible" (never retried); legacy rows
+lacking RUTs are the same queue. S28.3 priority tribunals/demandantes first, then newest.
 """
 
 from datetime import date, datetime, timedelta
@@ -25,6 +25,7 @@ from tests.services.test_pjud_busqueda_fecha import (  # noqa: F401
     H,
     almacen,
     almacen_en_memoria,
+    pedir_pdfs,
 )
 
 AHORA = datetime(2026, 11, 27, 12, 30)  # 09:30 Chile
@@ -177,7 +178,8 @@ async def test_single_todos_search_lists_every_tribunal_in_one_action(db):
 
 # --- S28.2 confirmation ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_confirmation_opens_each_candidate_and_reads_the_pdf_at_once(db):
+async def test_confirmation_opens_each_candidate_without_reading_its_pdf(db):
+    """S29.1 (was ``..._and_reads_the_pdf_at_once``, S28.2/S27.1): modal only, no PDF."""
     _catalogo(db)
     b = _busq(db)
     await _listar(db, Registro(), b)
@@ -185,12 +187,10 @@ async def test_confirmation_opens_each_candidate_and_reads_the_pdf_at_once(db):
     r = await _confirmar(db, drv)
     assert _estados(db) == {"C-1001-2026": CON_ABOGADO, "C-1002-2026": CONFIRMADA,
                             "C-1003-2026": CONFIRMADA, "C-1004-2026": CON_ABOGADO}
-    assert [e for e in drv.eventos if e.startswith("pdf:")] == ["pdf:FAKE.JWT.DEMANDA-2", "pdf:FAKE.JWT.DEMANDA-3"]
-    i2 = drv.eventos.index("modal:C-1002-2026")
-    assert drv.eventos[i2 + 1] == "pdf:FAKE.JWT.DEMANDA-2"  # the PDF right after its modal
+    assert [e for e in drv.eventos if e.startswith("pdf:")] == []
     d2 = _dem(db, "C-1002-2026")
-    assert d2.pdf_storage_key == f"demandas-publicas/{d2.id}.pdf" and almacen().objetos[d2.pdf_storage_key]
-    assert d2.texto_demanda and d2.monto == 2000000 and d2.partes_rut and d2.litigantes
+    assert d2.pdf_storage_key is None and almacen().objetos == {}
+    assert (d2.texto_demanda, d2.monto) == (None, None) and d2.partes_rut and d2.litigantes
     assert d2.procedimiento == "Ejecutivo Obligación de Dar"
     d1 = _dem(db, "C-1001-2026")
     assert d1.pdf_storage_key == "" and d1.texto_demanda is None  # verifier B1: marked, never fetched
@@ -239,8 +239,10 @@ async def test_a_requeued_causa_pjud_no_longer_returns_keeps_its_confirmation(db
 
 @pytest.mark.asyncio
 async def test_unreadable_pdf_confirms_the_causa_and_is_retried_once_then_marked(db):
+    """S29.3: now only for a requested PDF (the confirmation itself never reads it, S29.1)."""
     _catalogo(db)
     await _listar(db, Registro(), _busq(db, desde=D25, hasta=D25))
+    pedir_pdfs(db)
     await _confirmar(db, Registro(pdf=None))
     d = _dem(db, "C-1002-2026")
     assert (d.estado_confirmacion, d.pdf_storage_key) == (CONFIRMADA, None)
@@ -253,7 +255,8 @@ async def test_unreadable_pdf_confirms_the_causa_and_is_retried_once_then_marked
 
 
 @pytest.mark.asyncio
-async def test_legacy_rows_lacking_rut_or_pdf_are_the_same_queue(db):
+async def test_legacy_rows_lacking_rut_are_the_same_queue(db):
+    """S29.1 (was ``..._lacking_rut_or_pdf_...``): completed by the modal only; the PDF waits for a request."""
     _catalogo(db)
     db.add(DemandaPublica(rol="C-1003-2026", tribunal=TRIB, caratulado="x", fecha_ingreso=D25, litigantes=[],
                           texto_demanda="viejo"))
@@ -262,14 +265,17 @@ async def test_legacy_rows_lacking_rut_or_pdf_are_the_same_queue(db):
     drv = Registro()
     r = await _confirmar(db, drv)
     d = _dem(db, "C-1003-2026")
-    assert d.estado_confirmacion == CONFIRMADA and d.partes_rut and d.pdf_storage_key
+    assert d.estado_confirmacion == CONFIRMADA and d.partes_rut and d.pdf_storage_key is None
+    assert drv.pdfs == []
     assert r["completadas"] == 1 and svc.hay_por_confirmar(db) is False
 
 
 @pytest.mark.asyncio
 async def test_pjud_block_during_confirmation_propagates_and_keeps_the_candidate(db):
+    """S29.3: the block now comes from a requested PDF read after its modal."""
     _catalogo(db)
     await _listar(db, Registro(), _busq(db, desde=D25, hasta=D25))
+    pedir_pdfs(db)
     with pytest.raises(PJUDBlockedError):
         await _confirmar(db, Registro(pdf=PJUDBlockedError("La URL solicitada ha sido rechazada")))
     assert _dem(db, "C-1002-2026").estado_confirmacion == CONFIRMADA  # confirmed before its PDF
@@ -285,7 +291,7 @@ async def test_confirmation_spends_the_hourly_budget_and_resumes_next_hour(db, m
     drv = Registro()
     r = await _confirmar(db, drv)
     assert r.get("tope_hora") is True
-    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", "pdf:FAKE.JWT.DEMANDA-2"]
+    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026"]  # S29.1: no PDF after the modal
     assert svc.confirmacion_con_presupuesto(db, HOY, AHORA) is False
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
     await _confirmar(db, Registro(), ahora=datetime(2026, 11, 27, 13, 0))

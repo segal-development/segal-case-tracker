@@ -2,7 +2,8 @@
 
 S3.1 pacing defaults (no daily cap by default, 90 actions/hour), S3.3 one search per date range with
 per-tribunal fallback. S3.2 (PDF read later by the backfill) is replaced by causas-nuevas-sin-abogado
-S27.1 for this feature: the PDF is read right after its modal (see test_pjud_busqueda_pdf_guardado).
+S29 for this feature: the confirmation never reads the PDF; a requested PDF is read right after its
+modal (see test_pjud_busqueda_pdf_pedido).
 """
 
 from datetime import date, datetime
@@ -112,19 +113,19 @@ def _dem(db, rol):
 
 
 @pytest.mark.asyncio
-async def test_search_opens_each_causa_once_and_reads_its_pdf_inline(db):
-    """Was ``..._never_reads_the_pdf`` (S3.2): S27.1 reads the PDF with the modal's own token."""
+async def test_search_opens_each_causa_once_and_never_reads_its_pdf(db):
+    """S29.1 (was S27.1's ``..._reads_its_pdf_inline``): one modal per causa and no PDF read."""
     drv = FakeDriver()
     await _proc(db, drv, _busq(db))
-    assert drv.pdfs == [DOC_2, DOC_3]
+    assert drv.pdfs == []
     assert sorted(drv.modales_abiertos) == ["C-1001-2026", "C-1002-2026", "C-1003-2026", "C-1004-2026"]
     d = _dem(db, "C-1002-2026")
     assert d.pjud_doc_token == DOC_2
     assert {"rol": "DDO.", "nombre": "DEMANDADA FICTICIA TRES", "rut": "66666666-6"} in d.partes_rut
     assert len(d.partes_rut) == 4 and "66666666" not in str(d.litigantes)
     assert d.procedimiento == "Ejecutivo Obligación de Dar"  # from the modal
-    assert (d.texto_demanda, d.monto, d.petitorio) == ("TEXTO por la suma de $ 2.000.000", 2000000, [])
-    assert d.pdf_storage_key == f"demandas-publicas/{d.id}.pdf"
+    assert (d.texto_demanda, d.monto, d.petitorio) == (None, None, [])
+    assert d.pdf_storage_key is None
 
 
 @pytest.mark.asyncio
@@ -151,12 +152,12 @@ async def test_search_spends_one_action_per_search_modal_and_pdf(db, monkeypatch
 
 @pytest.mark.asyncio
 async def test_search_fills_the_structure_from_the_pdf_text(db, monkeypatch):
-    """Was ``test_backfill_fills_...`` (S3.2): the structure now comes from the inline PDF (S27.1)."""
-    from tests.services.test_pjud_busqueda_fecha import FIX
+    """Was ``test_backfill_fills_...`` (S3.2): the structure comes from a requested PDF (S29.3)."""
+    from tests.services.test_pjud_busqueda_fecha import FIX, _proc_con_pdf
 
     texto = (FIX / "demanda_texto_completo.txt").read_text(encoding="utf-8")
     monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: texto)
-    await _proc(db, FakeDriver(), _busq(db))
+    await _proc_con_pdf(db, FakeDriver(), _busq(db))
     d = _dem(db, "C-1002-2026")
     assert d.procedimiento == "Ejecutivo Obligación de Dar"
     assert d.materia == "Cobro de pagaré" and d.documento_codigo == "DOC-2026-0001"
@@ -166,11 +167,14 @@ async def test_search_fills_the_structure_from_the_pdf_text(db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_failed_reopen_keeps_the_row_pending_and_brakes_after_three(db):
-    """Kept from S3.2: a failing tribunal+day search leaves rows pending; 3 failures stop the run."""
+    """Kept from S3.2: a failing tribunal+day search leaves rows pending; 3 failures stop the run.
+
+    S29.1: a row lacking only its PDF is work once its PDF is requested (S29.3)."""
     _catalogo(db)
     for i, rol in enumerate(("C-2001-2026", "C-2002-2026", "C-2003-2026", "C-2004-2026")):
         db.add(DemandaPublica(rol=rol, tribunal=TRIB, caratulado="x", fecha_ingreso=date(2026, 11, 20 + i),
-                              litigantes=[], partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}]))
+                              litigantes=[], partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}],
+                              pdf_solicitado_at=datetime(2026, 11, 27, 10, i)))
     db.commit()
     drv = FakeDriver(fail_search=True)
     r = await _bf(db, drv)
@@ -260,7 +264,7 @@ def _unica_registrada(db, b):
 
 
 @pytest.mark.asyncio
-async def test_single_search_reviews_every_tribunal_and_saves_c_causas_with_their_pdf(db):
+async def test_single_search_reviews_every_tribunal_and_confirms_c_causas_without_their_pdf(db):
     from app.models.revision_publica import TribunalDiaRevisado
 
     b = _todos(db)
@@ -274,7 +278,7 @@ async def test_single_search_reviews_every_tribunal_and_saves_c_causas_with_thei
     }
     assert r["busqueda_unica"] is True and _unica_registrada(db, b) is True
     c = await svc.confirmar_pendientes(db, drv, hoy=HOY)  # S28.2: one search per tribunal, then its modals
-    assert [x[1] for x in drv.busquedas] == ["259", "260"] and len(drv.pdfs) == 4
+    assert [x[1] for x in drv.busquedas] == ["259", "260"] and drv.pdfs == []  # S29.1: no PDF read
     assert _confirmadas(db) == sorted(
         [("C-1002-2026", TRIB), ("C-1003-2026", TRIB), ("C-1002-2026", TRIB2), ("C-1003-2026", TRIB2)]
     )

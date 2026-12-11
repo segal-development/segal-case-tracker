@@ -424,9 +424,9 @@ async def test_causa_pending_backfill_triggers_a_run(db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hecho", ["demandas-publicas/1.pdf", ""], ids=["stored", "marked-unreadable"])
-async def test_causa_without_a_stored_pdf_triggers_a_run(db, hecho):
-    """S27.4 (was S3.2's "token, no text yet"): a causa with RUTs but no stored PDF is backfill work,
-    until its PDF is stored or it is marked ("") as unreadable / no longer returned."""
+async def test_causa_without_a_stored_pdf_triggers_a_run_only_when_requested(db, hecho):
+    """S29.1/S29.3 (was S27.4's "a causa with RUTs but no stored PDF is backfill work"): such a causa
+    is work only once its PDF is requested, until the PDF is stored or marked ("") as unreadable."""
     from app.models.demanda_publica import DemandaPublica
 
     _catalogo(db)
@@ -435,11 +435,33 @@ async def test_causa_without_a_stored_pdf_triggers_a_run(db, hecho):
                           pjud_doc_token="T.T.T", texto_demanda="texto"))
     db.commit()
     run, _ = await _hook(db)
+    run.assert_not_called()
+    db.query(DemandaPublica).one().pdf_solicitado_at = datetime(2026, 11, 25, 8, 0)
+    db.commit()
+    run, _ = await _hook(db)
     run.assert_awaited_once()
-    db.query(DemandaPublica).one().pdf_storage_key = hecho
+    d = db.query(DemandaPublica).one()
+    d.pdf_storage_key, d.pdf_solicitado_at = hecho, None
     db.commit()
     run, _ = await _hook(db)
     run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_requested_pdf_waits_while_tracking_is_failing(db, monkeypatch):
+    """S29.3: the PDF requests run behind the same tracking-health gate as the confirmation."""
+    from app.models.demanda_publica import DemandaPublica
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    db.add(DemandaPublica(rol="C-3-2026", tribunal="A", caratulado="x", fecha_ingreso=date(2026, 11, 1),
+                          litigantes=[], partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}],
+                          pdf_solicitado_at=datetime(2026, 11, 25, 8, 0)))
+    db.commit()
+    monkeypatch.setattr(svc, "seguimiento_fallando", lambda _db: True)
+    run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
 
 
 @pytest.mark.asyncio

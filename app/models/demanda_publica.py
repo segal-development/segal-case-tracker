@@ -30,6 +30,22 @@ CONFIRMADA = "confirmada_sin_abogado"
 CON_ABOGADO = "con_abogado"
 ESTADOS_CONFIRMACION = (POR_CONFIRMAR, CONFIRMADA, CON_ABOGADO)
 
+# S29.4 ``pdf_estado`` of an item: stored / requested, not stored yet / marked unreadable / not requested.
+PDF_DISPONIBLE = "disponible"
+PDF_PEDIDO = "pedido"
+PDF_NO_DISPONIBLE = "no_disponible"
+
+
+def pdf_estado(d: "DemandaPublica") -> str | None:
+    """S29.4: "disponible" (stored), "no_disponible" (marked ``""``), "pedido" (requested) or None."""
+    if d.pdf_storage_key:
+        return PDF_DISPONIBLE
+    if d.pdf_storage_key == "":
+        return PDF_NO_DISPONIBLE
+    if d.pdf_solicitado_at is not None:
+        return PDF_PEDIDO
+    return None
+
 
 class DemandaPublica(Base):
     __tablename__ = "pjud_demandas_publicas"
@@ -65,3 +81,7 @@ class DemandaPublica(Base):
     estado_confirmacion = Column(
         String(32), nullable=False, default=CONFIRMADA, server_default=CONFIRMADA, index=True
     )
+    # S29.2: when the PDF was requested from the page (naive UTC). The confirmation no longer reads the
+    # PDF (S29.1); the station reads requested ones first, oldest first, and clears this once the PDF is
+    # stored or marked "" (S29.3). NULL = not requested (or the request was served).
+    pdf_solicitado_at = Column(DateTime, nullable=True)

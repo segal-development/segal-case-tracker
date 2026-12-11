@@ -6,9 +6,10 @@ catalogue and the processing of one ``BusquedaPublica`` (S8-S12).
 
 S28, two phases: the listing (``procesar_busqueda``) saves every C row of PJUD's answer as a
 ``por_confirmar`` candidate without opening any modal; the confirmation queue
-(``confirmar_pendientes``) then opens each candidate's modal and reads its demand PDF right away
-(its PJUD token expires in 1 h, S27), storing it privately through the storage service. The daily
-modal cap is a ledger kept in a ``BusquedaFechaRun`` row per Chile day (corte ``"0"``).
+(``confirmar_pendientes``) then opens each candidate's modal. S29: the confirmation never reads the
+PDF; a PDF requested from the page (``pdf_solicitado_at``) is read right after a fresh modal (its PJUD
+token expires in 1 h, S27) and stored privately through the storage service, before any confirmation.
+The daily modal cap is a ledger kept in a ``BusquedaFechaRun`` row per Chile day (corte ``"0"``).
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import random
 import re
 from datetime import UTC, date, datetime, time, timedelta
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,7 +28,7 @@ from app.config import settings
 from app.models.busqueda_fecha_run import BusquedaFechaRun
 from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica, BusquedaPublicaDemanda
 from app.models.court import Court
-from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica
+from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica, pdf_estado
 from app.models.revision_publica import CausaRevisada, TribunalDiaRevisado
 from app.models.tribunal_publico import TribunalPublico
 from app.scrapper.pjud import publico_fecha as pf
@@ -40,6 +41,9 @@ logger = logging.getLogger(__name__)
 
 _LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day}
 _LEDGER_HORA = "acciones_por_hora"  # {"YYYY-MM-DDTHH" Chile hour: public PJUD actions made that hour} (S22.2)
+_LEDGER_PDF = "pdf_ilegibles"  # {demanda id: unreadable reads of its requested PDF} (S29.3)
+
+__all__ = ["pdf_estado"]  # S29.4, re-exported for the station code and its tests
 JITTER = 0.25
 CORTE_TODOS = "0"  # PJUD "Todos": the corte is always all of them (S10)
 CATALOGO_MAX_EDAD = timedelta(days=7)
@@ -737,17 +741,25 @@ def no_disponible(d: DemandaPublica) -> bool:
     return d.estado_confirmacion == POR_CONFIRMAR and _marcada(d)
 
 
+def _pedido(d: DemandaPublica) -> bool:
+    """S29.3: the PDF was requested from the page and is neither stored nor marked yet."""
+    return d.pdf_solicitado_at is not None and d.pdf_storage_key is None and d.estado_confirmacion != CON_ABOGADO
+
+
 def _pendiente(d: DemandaPublica) -> bool:
     """Work of the one confirmation queue.
 
-    ``por_confirmar`` → open its modal (+ PDF). ``confirmada_sin_abogado`` lacking RUTs or a stored
-    PDF → complete it (the former S24.4/S27.4 backfill). ``con_abogado`` and marked rows → never.
+    A requested PDF → modal + PDF (S29.3). ``por_confirmar`` → open its modal (S29.1: no PDF).
+    ``confirmada_sin_abogado`` lacking RUTs → complete them by its modal only. A confirmed row lacking
+    only its PDF is not work until it is requested. ``con_abogado`` and marked rows → never.
     """
+    if _pedido(d):
+        return True
     if d.estado_confirmacion == CON_ABOGADO or _marcada(d):
         return False
     if d.estado_confirmacion == POR_CONFIRMAR:
         return True
-    return d.partes_rut is None or d.pdf_storage_key is None
+    return d.partes_rut is None
 
 
 def _cola(db: Session) -> list[tuple[DemandaPublica, str]]:
@@ -761,7 +773,7 @@ def _cola(db: Session) -> list[tuple[DemandaPublica, str]]:
             or_(
                 DemandaPublica.estado_confirmacion == POR_CONFIRMAR,
                 DemandaPublica.partes_rut.is_(None),
-                DemandaPublica.pdf_storage_key.is_(None),
+                and_(DemandaPublica.pdf_solicitado_at.isnot(None), DemandaPublica.pdf_storage_key.is_(None)),
             ),
         )
         .all()
@@ -800,10 +812,18 @@ def _prioritarias(db: Session) -> set[int]:
 
 
 def _pendientes_pjud(db: Session) -> list[tuple[DemandaPublica, str]]:
-    """The confirmation queue in order: priority matches first (S28.3), then newest fecha de ingreso."""
+    """The queue in order: requested PDFs first, oldest request first (S29.3); then the confirmation,
+    priority matches first (S28.3), then newest fecha de ingreso."""
     cola = _cola(db)
     prio = _prioritarias(db) if cola else set()
-    cola.sort(key=lambda x: (x[0].id not in prio, -x[0].fecha_ingreso.toordinal(), x[1], x[0].id))
+
+    def orden(x: tuple[DemandaPublica, str]) -> tuple:
+        d, valor = x
+        if _pedido(d):
+            return (0, d.pdf_solicitado_at, False, 0, "", d.id)
+        return (1, datetime.min, d.id not in prio, -d.fecha_ingreso.toordinal(), valor, d.id)
+
+    cola.sort(key=orden)
     return cola
 
 
@@ -898,22 +918,23 @@ def _marcar_no_devuelta(d: DemandaPublica) -> bool:
         d.partes_rut = []
     if d.pdf_storage_key is None:
         d.pdf_storage_key = SIN_PDF
+    d.pdf_solicitado_at = None  # S29.3: a request is cleared once its PDF is marked
     return d.estado_confirmacion == POR_CONFIRMAR
 
 
 async def confirmar_pendientes(
     db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None, sleep=None, rng=None, reloj=None
 ) -> dict:
-    """S28.2 confirmation queue, inside the S22 hourly budget and the daily modal cap.
+    """S28.2/S29 queue, inside the S22 hourly budget and the daily modal cap.
 
     In ``_pendientes_pjud`` order, each causa's tribunal is searched (the answer is reused within the
-    run while fresh), its modal opened and, when it has no defendant lawyer, its PDF read right away
-    with the fresh token, then uploaded and parsed (S27). A candidate becomes
-    ``confirmada_sin_abogado`` or ``con_abogado``; one PJUD no longer returns is "no disponible"
-    (marked, never retried). Confirmed causas lacking RUTs or a stored PDF (rows saved before S28,
-    or whose PDF was unreadable at confirmation) are completed the same way; a PDF still unreadable
-    is marked ``""``. Resumable and idempotent. Monto of causas that already have text comes from
-    that text, with no PJUD call. 3 consecutive failures stop the run.
+    run while fresh) and its modal opened. Requested PDFs go first (S29.3): right after the modal the
+    PDF is read with the fresh token, uploaded and parsed (S27); the request is cleared once the PDF
+    is stored or marked ``""`` (unreadable after its one retry). Then the confirmation (S29.1, modal
+    only, never the PDF): a candidate becomes ``confirmada_sin_abogado`` or ``con_abogado``; one PJUD
+    no longer returns is "no disponible" (marked, never retried). Confirmed causas lacking RUTs are
+    completed by their modal. Resumable and idempotent. Monto of causas that already have text comes
+    from that text, with no PJUD call. 3 consecutive failures stop the run.
     """
     hoy = hoy or _chile_today()
     ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
@@ -927,6 +948,7 @@ async def confirmar_pendientes(
         if cap[0] <= 0:
             resumen["tope"] = True
             return resumen
+        pedido = _pedido(d)
         try:
             filas = await _filas_para(db, driver, ritmo, cache, valor, d, cola)
         except _SinPresupuestoHora:
@@ -948,7 +970,7 @@ async def confirmar_pendientes(
             db.commit()
             continue
         try:
-            await _confirmar_una(db, driver, ritmo, hoy, cap, d, fila, resumen, estado)
+            await _confirmar_una(db, driver, ritmo, hoy, cap, d, fila, resumen, estado, pedido=pedido)
         except _SinPresupuestoHora:
             db.rollback()
             resumen["tope_hora"] = True
@@ -976,17 +998,20 @@ def _resultado(resumen: dict, estado: dict, subido: bool) -> None:
 
 
 async def _confirmar_una(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], d: DemandaPublica, fila,
-                         resumen: dict, estado: dict) -> None:
-    """Open one causa's modal (one hourly action, one daily-cap detail) and act on it."""
+                         resumen: dict, estado: dict, *, pedido: bool = False) -> None:
+    """Open one causa's modal (one hourly action, one daily-cap detail) and act on it.
+
+    ``pedido`` (S29.3): its PDF was requested, so it is read right after this modal.
+    """
     ritmo.reservar(db)  # raises _SinPresupuestoHora before anything is spent
     cap[0] -= 1
     _registrar_detalle(db, hoy)
     await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
     html = await driver.abrir_detalle(fila)
     if d.estado_confirmacion == POR_CONFIRMAR:
-        await _confirmar_candidata(db, driver, ritmo, d, fila, html, resumen, estado)
+        await _confirmar_candidata(db, driver, ritmo, d, fila, html, resumen, estado, pedido=pedido)
     else:
-        await _completar_confirmada(db, driver, ritmo, d, html, resumen, estado)
+        await _completar_confirmada(db, driver, ritmo, d, html, resumen, estado, pedido=pedido)
 
 
 def _descartar_datos_personales(d: DemandaPublica) -> None:
@@ -999,11 +1024,15 @@ def _descartar_datos_personales(d: DemandaPublica) -> None:
     d.monto = None
     d.pjud_doc_token = None
     d.pdf_storage_key = ""
+    d.pdf_solicitado_at = None  # S29.3: a request for it is cleared too
 
 
 async def _confirmar_candidata(db, driver, ritmo: _Ritmo, d: DemandaPublica, fila, html: str,
-                               resumen: dict, estado: dict) -> None:
-    """S28.2: ``con_abogado`` (kept as reviewed, never listed) or ``confirmada_sin_abogado`` + PDF."""
+                               resumen: dict, estado: dict, *, pedido: bool = False) -> None:
+    """S28.2: ``con_abogado`` (kept as reviewed, never listed) or ``confirmada_sin_abogado``.
+
+    S29.1: the PDF is never read here unless it was requested (S29.3, ``pedido``).
+    """
     litigantes = pf.parse_litigantes(html)
     d.litigantes = _litigantes_json(litigantes)
     if not pf.sin_abogado_demandado(litigantes):
@@ -1026,33 +1055,69 @@ async def _confirmar_candidata(db, driver, ritmo: _Ritmo, d: DemandaPublica, fil
     _upsert_revision(db, fila, tiene_abogado=False, demanda_id=d.id)
     db.commit()  # confirmed before its PDF is read: a PDF problem never loses it
     resumen["confirmadas"] += 1
-    subido = True
-    if d.pdf_storage_key is None and valor:
-        # S27.1: read at once with this modal's token (it expires in 1 h). Unreadable → stays NULL,
-        # so the queue retries it once more (then it is marked "").
-        data = await _leer_pdf(db, driver, ritmo, valor)
-        if data is not None:
-            subido = _guardar_pdf(d, data)
-            resumen["pdfs"] += 1 if subido else 0
-            db.commit()
-    _resultado(resumen, estado, subido)
+    if pedido:
+        await _pdf_pedido(db, driver, ritmo, d, valor, resumen, estado)
+    else:
+        estado["seguidos"] = 0
 
 
 async def _completar_confirmada(db, driver, ritmo: _Ritmo, d: DemandaPublica, html: str,
-                                resumen: dict, estado: dict) -> None:
-    """S24.4 + S27.4: RUTs from the modal, then its PDF at once with the fresh token."""
+                                resumen: dict, estado: dict, *, pedido: bool = False) -> None:
+    """S24.4: RUTs from the modal (S29.1: modal only); a requested PDF at once with the fresh token."""
     if d.partes_rut is None:
         d.partes_rut = _partes_rut_json(pf.parse_litigantes(html))
     nuevo = pf.extraer_valor_demanda(html)
     d.pjud_doc_token = nuevo or d.pjud_doc_token
-    subido = True
-    if d.pdf_storage_key is None:
-        data = await _leer_pdf(db, driver, ritmo, nuevo) if nuevo else None
-        if data is None:
-            d.pdf_storage_key = SIN_PDF  # unreadable after its one retry: never again
-        else:
-            subido = _guardar_pdf(d, data)
-            resumen["pdfs"] += 1 if subido else 0
     db.commit()
     resumen["completadas"] += 1
+    if pedido:
+        await _pdf_pedido(db, driver, ritmo, d, nuevo, resumen, estado)
+    else:
+        estado["seguidos"] = 0
+
+
+#: S29.3: reads of a requested PDF that may come back unreadable before it is marked ``""`` (one retry).
+INTENTOS_PDF = 2
+
+
+def _registrar_pdf_ilegible(db: Session, hoy: date, demanda_id: int) -> int:
+    """Count one unreadable read of a requested PDF; returns its total over every run (committed)."""
+    run = db.query(BusquedaFechaRun).filter_by(fecha=hoy, corte=CORTE_TODOS).one_or_none()
+    if run is None:
+        run = BusquedaFechaRun(
+            fecha=hoy, corte=CORTE_TODOS, status="done", contadores={}, started_at=datetime.utcnow()
+        )
+        db.add(run)
+    ledger = dict((run.contadores or {}).get(_LEDGER_PDF) or {})
+    key = str(demanda_id)
+    ledger[key] = int(ledger.get(key, 0)) + 1
+    run.contadores = {**(run.contadores or {}), _LEDGER_PDF: ledger}
+    db.flush()
+    total = 0
+    for (cont,) in db.query(BusquedaFechaRun.contadores).all():
+        total += int(((cont or {}).get(_LEDGER_PDF) or {}).get(key, 0))
+    db.commit()
+    return total
+
+
+async def _pdf_pedido(db, driver, ritmo: _Ritmo, d: DemandaPublica, valor: str | None,
+                      resumen: dict, estado: dict) -> None:
+    """S29.3: read the requested PDF with this modal's fresh token, store it and parse it (S27 code).
+
+    Stored → the request is cleared. Unreadable → kept for its one retry, then marked ``""`` and
+    cleared. An upload failure keeps the request and counts as a failure (the run brakes after 3).
+    """
+    data = await _leer_pdf(db, driver, ritmo, valor) if valor else None
+    if data is None:
+        if _registrar_pdf_ilegible(db, ritmo.hoy, d.id) >= INTENTOS_PDF:
+            d.pdf_storage_key = SIN_PDF
+            d.pdf_solicitado_at = None
+        db.commit()
+        estado["seguidos"] = 0  # PJUD answered the modal: an unreadable PDF is not a run failure
+        return
+    subido = _guardar_pdf(d, data)
+    if subido:
+        d.pdf_solicitado_at = None
+        resumen["pdfs"] += 1
+    db.commit()
     _resultado(resumen, estado, subido)
