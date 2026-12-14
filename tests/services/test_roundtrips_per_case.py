@@ -469,8 +469,9 @@ async def test_expire_on_commit_restored_when_the_case_fails(db, seeded, monkeyp
         raise RuntimeError("document phase exploded")
 
     monkeypatch.setattr(DocumentPersistenceService, "persist_from_detail", boom)
-    api_case = PJUDCase(rol=ROL, tribunal="t", caratulado="c", fecha_ingreso="01/01/2024",
-                        case_token="case-token")
+    # The seeded court's name (S4: a case of another tribunal is never picked).
+    api_case = PJUDCase(rol=ROL, tribunal="1er Juzgado Civil de Santiago", caratulado="c",
+                        fecha_ingreso="01/01/2024", case_token="case-token")
     _, _, errors = await detect_and_sync_movements(
         db, _FakeScraper(_detail(2, "g1")), object(), lawyer.id, [api_case],
         selected_cases=[api_case],

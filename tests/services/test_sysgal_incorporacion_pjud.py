@@ -74,9 +74,11 @@ class Fake:
     def __init__(self, *results):
         self.results = list(results)
         self.calls = []
+        self.courts = []
 
-    async def __call__(self, rol, corte):
+    async def __call__(self, rol, corte, **court):
         self.calls.append((rol, corte))
+        self.courts.append(court)
         r = self.results.pop(0) if len(self.results) > 1 else self.results[0]
         if isinstance(r, Exception):
             raise r
@@ -452,7 +454,7 @@ async def test_unexpected_failure_logs_where_it_was_raised_without_the_message(d
     _item(db, court, 1)
     db.commit()
 
-    async def failing_fetch(rol, corte):
+    async def failing_fetch(rol, corte, **_court):
         raise ValueError("super-secret <html>page body</html>")
 
     with caplog.at_level("WARNING"):
@@ -539,3 +541,42 @@ async def test_detail_without_rol_is_a_named_kind_in_error_and_brake_message(db,
         "Incorporación desde Sysgal detenida: detalle sin ROL. Se reintenta mañana.")
     errores = {r.ultimo_error for r in rows if (db.refresh(r) or True) and r.ultimo_error}
     assert errores == {"detalle sin ROL"}
+
+
+# --- S1/S2 (odd/tasks/consulta-por-tribunal.md): the queue's court reaches the consulta and a
+# detail of another tribunal is "not found" (no Case, no movements, no litigantes).
+
+
+@pytest.mark.asyncio
+async def test_fetch_receives_the_court_tribunal_code_and_name(db, court, lawyer):
+    _ritmo(db)
+    _item(db, court, 1)
+    db.commit()
+    fetch = Fake(None)
+
+    await _run(db, fetch)
+
+    assert fetch.calls == [("C-1-2026", 90)]
+    assert fetch.courts == [{"tribunal": 4, "court_name": "4º Juzgado Civil de Santiago"}]
+
+
+@pytest.mark.asyncio
+async def test_tribunal_mismatch_is_no_visible_and_persists_nothing(db, court, lawyer):
+    from app.models.case_litigante import CaseLitigante
+    from app.scrapper.pjud.exceptions import ConsultaTribunalMismatch
+
+    _ritmo(db, dia=100, hora=100)
+    rows = [_item(db, court, n)[1] for n in range(1, 5)]
+    db.commit()
+    mismatch = ConsultaTribunalMismatch("C-1-2026", court.name, "17º Juzgado Civil de Santiago")
+
+    stats, notify = await _run(db, Fake(mismatch))
+
+    assert (stats["no_visible"], stats["fallos"], stats["incorporadas"], stats["frenada"]) == (4, 0, 0, False)
+    notify.assert_not_called()  # never a failure streak, never the brake
+    for row in rows:
+        db.refresh(row)
+        assert (row.estado, row.case_id, row.ultimo_error, row.intentos) == ("no_visible", None, None, 0)
+    assert db.query(Case).count() == 0
+    assert db.query(Movement).count() == 0
+    assert db.query(CaseLitigante).count() == 0

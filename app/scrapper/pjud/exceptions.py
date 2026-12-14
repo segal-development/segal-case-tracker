@@ -153,6 +153,23 @@ class ConsultaSessionExpired(PJUDError):
     """Raised when consulta_by_rol detects a dead session redirect instead of search results."""
 
 
+class ConsultaTribunalMismatch(PJUDError):
+    """The consulta detail belongs to another tribunal than the expected court.
+
+    A ROL repeats across courts (C-10221-2026 exists in 10 Santiago courts), so a
+    detail whose ``Tribunal:`` differs from the case's court is another causa.
+    Every caller handles it as "not found" and persists nothing from it.
+    """
+
+    def __init__(self, rol: str, expected: str, found: str):
+        super().__init__(
+            f"consulta_by_rol {rol}: detail tribunal {found!r} is not the expected {expected!r}"
+        )
+        self.rol = rol
+        self.expected = expected
+        self.found = found
+
+
 class SessionNotAuthenticatedError(PJUDError):
     """Raised when session restoration did not produce an authenticated PJUD page.
 

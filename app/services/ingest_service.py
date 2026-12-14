@@ -265,6 +265,47 @@ class IngestService:
 
         return result
 
+    def _resolve_firm_case(
+        self,
+        owner_id: int,
+        rol: str,
+        court_name: str | None = None,
+        competencia: str | None = None,
+    ) -> tuple:
+        """``(case, None)`` for the firm's ``rol``, or ``(None, reason)``. Never arbitrary.
+
+        A ROL repeats across courts (C-10221-2026 exists in 10 Santiago courts).
+        When the payload carries ``court_name`` only a candidate of that court
+        (normalized) is returned, even if every candidate sits in one other court.
+        Without it, one court's candidates give its lowest id (cuadernos of one
+        causa) and several courts are refused. A refusal is logged.
+        """
+        from app.services.estado_diario_probe import normalize_court_name
+
+        query = (
+            self.db.query(Case, Court.name)
+            .outerjoin(Court, Court.id == Case.court_id)
+            .filter(Case.lawyer_id == owner_id, Case.rol == rol)
+        )
+        if competencia is not None:
+            query = query.filter(Case.competencia == competencia)
+        candidates = query.order_by(Case.id).all()
+        if not candidates:
+            return None, f"Unknown case rol for lawyer: {rol!r}"
+        want = normalize_court_name(court_name)
+        if want:
+            for case, name in candidates:
+                if normalize_court_name(name) == want:
+                    return case, None
+        elif len({case.court_id for case, _ in candidates}) == 1:
+            return candidates[0][0], None
+        reason = (
+            f"Case rol {rol!r} ({len(candidates)} case(s)) has no case in the payload court "
+            f"{court_name!r}; refused, nothing written"
+        )
+        logger.warning("ingest: %s", reason)
+        return None, reason
+
     def _firm_identities(self, owner_id: int, rols) -> dict:
         """{(rol, court_id, procedure): case_id} of the firm's cases for ``rols``.
 
@@ -519,22 +560,26 @@ class IngestService:
             rol = (item.get("rol") or "").strip().upper()
             html = item.get("html") or ""
 
-            case = (
-                self.db.query(Case)
-                .filter(Case.lawyer_id == owner_id, Case.rol == rol)
-                .first()
+            # Parsed first: the detail's ``Tribunal:`` is the payload's court,
+            # which decides between same-ROL cases of different courts.
+            parse_error: Exception | None = None
+            try:
+                detail = scraper._parse_case_detail_html(html, case_token="")
+            except Exception as exc:
+                detail, parse_error = None, exc
+
+            case, refusal = self._resolve_firm_case(
+                owner_id, rol, court_name=detail.case.tribunal if detail else None
             )
             if case is None:
-                result["errors"].append(f"Unknown case rol for lawyer: {rol!r}")
+                result["errors"].append(refusal)
                 continue
 
             self._upsert_case_lawyer_source(int(case.id), int(lawyer.id), datetime.utcnow())
             self.db.commit()
 
-            try:
-                detail = scraper._parse_case_detail_html(html, case_token="")
-            except Exception as exc:
-                result["errors"].append(f"Failed to parse detail for {rol}: {exc}")
+            if detail is None:
+                result["errors"].append(f"Failed to parse detail for {rol}: {parse_error}")
                 continue
 
             scraped_movements = convert_api_movements_to_scraped(
@@ -635,15 +680,8 @@ class IngestService:
                 year = _rol_year(rol)
                 if year is None or year >= current_year - 1:
                     continue
-            case = (
-                self.db.query(Case)
-                .filter(
-                    Case.lawyer_id == owner_id,
-                    Case.competencia == competencia,
-                    Case.rol == rol,
-                )
-                .first()
-            )
+            # No court in a failed ROL: a ROL of several courts is refused (logged).
+            case, _refusal = self._resolve_firm_case(owner_id, rol, competencia=competencia)
             if case is None:
                 continue
             case.last_detail_checked_at = datetime.utcnow()
@@ -734,14 +772,11 @@ class IngestService:
             doc_type = (item.get("doc_type") or "").strip()
             scope_key = (item.get("scope_key") or "").strip()
 
-            case = (
-                self.db.query(Case)
-                .filter(Case.lawyer_id == owner_id, Case.rol == rol)
-                .first()
-            )
+            # The document payload carries no court: a ROL of several courts is refused.
+            case, refusal = self._resolve_firm_case(owner_id, rol)
             if case is None:
                 result["skipped"] += 1
-                result["errors"].append(f"Unknown case rol for lawyer: {rol!r}")
+                result["errors"].append(refusal)
                 continue
 
             # Decode BEFORE any row creation so an invalid payload never leaves

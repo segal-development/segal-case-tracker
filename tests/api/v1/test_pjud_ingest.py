@@ -254,7 +254,8 @@ def seeded_case_firm(db):
 
     firm = db.query(Lawyer).filter(Lawyer.rut == FIRM_RUT).first()
 
-    court = Court(code="T1-MOV-FIRM", name="Juzgado Movements Firm Test", region="RM", type="civil")
+    # Same name as the detail HTML's ``Tribunal:`` (S3: the payload court decides the case).
+    court = Court(code="T1-MOV-FIRM", name="1 Juzgado Civil de Santiago", region="RM", type="civil")
     db.add(court)
     db.flush()
 
