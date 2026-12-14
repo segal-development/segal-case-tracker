@@ -151,7 +151,16 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - S30.4 A causa whose PDF fails is retried later with a backoff. It never blocks the queue.
   - S30.5 The Excel fills the PDF link column as soon as the PDF is stored (existing rule). It stays empty for rows without one.
 
+- S31 — Excel in the extractor's format. Carlos via Marcelo, 14/12: "para hacerlo mas rapido y se entienda, este excel es el que debe entregar. direccion - comuna y materia no". The reference file is ListadoPdfs_2026-10-02.xlsx: sheet "Listado", one row per causa, 3,997 rows, all values as text.
+  - S31.1 The export has exactly these columns, in this order: `RUT DEMANDADO`, `DV DEMANDADO`, `NOMBRE DEMANDADO`, `RUT DEMANDANTE`, `NOMBRE DEMANDANTE`, `URL PDF`, `MONTO`. Sheet name `Listado`. There are no other columns (no dirección, comuna, materia, ROL, tribunal, carátula, fecha).
+  - S31.2 `RUT DEMANDADO` holds only the digits without dots or check digit (e.g. `12345678`); `DV DEMANDADO` holds the check digit, uppercase (`K` or a digit). `RUT DEMANDANTE` holds digits plus check digit joined, with no dots or dash (e.g. `907430006`). Every cell is text.
+  - S31.3 One row per causa, using the first demandado and the first demandante of the causa. An unknown party leaves its cells empty.
+  - S31.4 `URL PDF` is the stored-PDF link (S27). It is empty when no PDF is stored. `MONTO` holds only digits as text, and is `0` when unknown.
+  - S31.5 The screen filters (#517) and the RUT switch (`demandas_publicas_rut_en_excel`) keep applying. With the switch off, the RUT columns are present but empty.
+
 ## Tasks
+
+- [ ] **T31** — S31.1–S31.5 backend: export in the extractor's 7-column format, tests.
 
 - [x] **T30** — S30.1–S30.5 backend: automatic PDF queue after confirmation (lowest priority), backfill of existing confirmed rows, retry backoff, tests.
 
@@ -384,3 +393,4 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **Backoff (S30.4):** a failed search, modal, unreadable PDF, failed upload, or a causa missing from PJUD's answer backs off for 1 h, doubled per consecutive failure (7 days max), with no give-up. Unlike S29.3, a missing causa is not marked `""`, so one odd answer cannot drop a whole tribunal. 3 consecutive PJUD or storage failures stop the run. A stored PDF resets both columns.
   - **pdf_estado unchanged:** an automatic row reads null until stored. "Traer PDF" still moves it to the manual queue.
   - **Changed test:** the S29.1 scheduler test "triggers a run only when requested" now states S30.1: a confirmed row without a PDF triggers a run until stored or marked, except during its backoff.
+- L34 (14/12, Carlos via Marcelo): "para hacerlo mas rapido y se entienda, este excel es el que debe entregar . direccion - comuna y materia no" — reference ListadoPdfs_2026-10-02.xlsx (structure measured without personal data: 10 columns; dirección, comuna and materia dropped; RUT demandado split from its DV, RUT demandante joined with its DV; MONTO is digits as text with 0 when unknown; one row per PDF).
