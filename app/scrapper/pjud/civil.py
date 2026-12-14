@@ -8,6 +8,7 @@ Uses SelectorRegistry for configurable, hot-reloadable selectors.
 import asyncio
 import logging
 import re
+from html import unescape as html_unescape
 from typing import List, Optional, Tuple
 
 from playwright.async_api import Page
@@ -28,6 +29,7 @@ from app.scrapper.pjud.base import (
 from app.scrapper.pjud.exceptions import (
     raise_if_rejected,
     ConsultaSessionExpired,
+    ConsultaTribunalMismatch,
     DetailEmptyError,
     DocumentTokenExpiredError,
     ScrapingError,
@@ -325,7 +327,7 @@ class CivilScraper(PJUDBaseScraper):
         # Tribunal
         trib_match = re.search(r'<strong>Tribunal:</strong>\s*([^<]+)', html, re.IGNORECASE)
         if trib_match:
-            tribunal = trib_match.group(1).strip()
+            tribunal = html_unescape(trib_match.group(1)).strip()
         
         # Parse cuadernos from select
         cuadernos = []
@@ -1205,6 +1207,7 @@ async () => {
         rol: str,
         corte: str,
         tribunal: str = "0",
+        court_name: str | None = None,
     ) -> Optional["PJUDCaseDetail"]:
         """Fetch a case's FULL detail from the public Consulta Unificada by ROL.
 
@@ -1215,8 +1218,14 @@ async () => {
 
         The consulta detail modal (#modalDetalleCivil via causaCivil.php) reuses the
         same #historiaCiv structure as Mis Causas, so _parse_case_detail_html applies
-        as-is. corte = PJUD Corte de Apelaciones code (Court.pjud_corte); tribunal=0
-        searches all tribunals of that corte (avoids needing the exact tribunal).
+        as-is. corte = PJUD Corte de Apelaciones code (Court.pjud_corte).
+
+        A ROL repeats across the tribunals of a corte, so the case's own tribunal
+        is required: ``tribunal`` (Court.pjud_tribunal) is posted when known; with
+        tribunal=0 the result row whose tribunal column matches ``court_name``
+        (normalized) is the only one opened. No match or several matches → None;
+        without ``court_name`` only a single-row result is opened. A parsed detail
+        whose tribunal is not ``court_name`` raises ConsultaTribunalMismatch.
         """
         from datetime import datetime
 
@@ -1230,7 +1239,9 @@ async () => {
 
         page = await self._get_page(session)
         for attempt in (1, 2):
-            fetched = await self._consulta_fetch_modal(page, rol, corte, tribunal, tipo_causa, numero, anio)
+            fetched = await self._consulta_fetch_modal(
+                page, rol, corte, tribunal, tipo_causa, numero, anio, court_name=court_name
+            )
             if fetched is None:
                 return None
             jwt, detail_html = fetched
@@ -1245,10 +1256,50 @@ async () => {
                     self._consulta_needs_reload = True
                     continue
                 raise DetailEmptyError(f"consulta_by_rol {rol}: detail modal has no ROL after retry")
+            if court_name:
+                self._check_detail_tribunal(rol, detail, court_name)
             await self._load_other_cuadernos(page, detail)
             return detail
 
-    async def _consulta_fetch_modal(self, page, rol, corte, tribunal, tipo_causa, numero, anio):
+    @staticmethod
+    def _check_detail_tribunal(rol: str, detail, court_name: str) -> None:
+        """Raise ConsultaTribunalMismatch unless the detail is of ``court_name``'s tribunal."""
+        from app.services.estado_diario_probe import normalize_court_name
+
+        found = (detail.case.tribunal or "").strip()
+        if normalize_court_name(found) != normalize_court_name(court_name):
+            raise ConsultaTribunalMismatch(rol, court_name, found)
+
+    def _consulta_token_for_court(
+        self, search_html: str, rol: str, court_name: str | None
+    ) -> str | None:
+        """The detail token of the result row of the expected tribunal, or None.
+
+        Never guesses: with ``court_name`` exactly one row must match its tribunal
+        column (normalized); without it the result must hold a single token.
+        """
+        from app.services.estado_diario_probe import normalize_court_name
+
+        if court_name:
+            want = normalize_court_name(court_name)
+            tokens = {
+                row.case_token
+                for row in self._parse_search_results_html(search_html)
+                if normalize_court_name(row.tribunal) == want
+            }
+        else:
+            tokens = set(re.findall(r"detalleCausaCivil\('([^']+)'\)", search_html))
+        if len(tokens) == 1:
+            return tokens.pop()
+        logger.warning(
+            f"consulta_by_rol {rol}: {len(tokens)} result rows for tribunal "
+            f"{court_name or '(not given)'}; not opening any (never guess)"
+        )
+        return None
+
+    async def _consulta_fetch_modal(
+        self, page, rol, corte, tribunal, tipo_causa, numero, anio, court_name=None
+    ):
         """Run search + open detail for one ROL on a clean page; (jwt, modal html) or None."""
         from app.scrapper.pjud.base import PJUD_INDEX_URL
 
@@ -1297,11 +1348,12 @@ async () => {
             logger.info(f"consulta_by_rol {rol}: not in consulta (reserved or not found)")
             return None
 
-        m = re.search(r"detalleCausaCivil\('([^']+)'\)", search_html)
-        if not m:
+        if not re.search(r"detalleCausaCivil\('([^']+)'\)", search_html):
             logger.warning(f"consulta_by_rol {rol}: no detail token in results")
             return None
-        jwt = m.group(1)
+        jwt = self._consulta_token_for_court(search_html, rol, court_name)
+        if jwt is None:
+            return None
 
         await page.evaluate(f"detalleCausaCivil('{jwt}')")
         await asyncio.sleep(5)
@@ -1388,7 +1440,7 @@ async () => {
                 rol=clean(cells[1]),
                 fecha_ingreso=clean(cells[2]),
                 caratulado=clean(cells[3]),
-                tribunal=clean(cells[4]) if len(cells) > 4 else "",
+                tribunal=html_unescape(clean(cells[4])).strip() if len(cells) > 4 else "",
                 case_token=token,
             ))
         
