@@ -694,6 +694,7 @@ def _sync_entities(
     webhooks: Optional[list] = None,
     notification_svc: Optional[Any] = None,
     budget: Optional[NotifyBudget] = None,
+    loaded: Optional[list] = None,
 ) -> list:
     """Upsert a list of scraped PJUD entity objects for a given case.
 
@@ -715,6 +716,10 @@ def _sync_entities(
     Alert creation is skipped when case or lawyer is None (safe for callers that
     only need storage and omit the notification context).
 
+    ``loaded`` (optional out-parameter) receives every row the case had BEFORE
+    this upsert (the batch prefetch), so the tribunal reconciliation needs no
+    query of its own.
+
     Returns:
         List of (row, is_new) tuples — one per input item.
         is_new=True only for genuine inserts; an updatable-field refresh on an
@@ -734,6 +739,8 @@ def _sync_entities(
         .filter(spec.model.case_id == case_id)
         .all()
     }
+    if loaded is not None:
+        loaded.extend(existing_by_key.values())
 
     for item in scraped_list:
         key = spec.natural_key_fn(item)
@@ -1269,8 +1276,13 @@ class SyncService:
         budget: Optional[NotifyBudget] = None,
         notification_svc: Optional[NotificationService] = None,
         silent: bool = False,
+        loaded: Optional[list] = None,
     ) -> Tuple[int, int]:
         """Sync movements for a case, detecting new ones.
+
+        ``loaded`` (optional out-parameter) receives every Movement row the case
+        had BEFORE this upsert (the batch prefetch), for the tribunal
+        reconciliation.
 
         ``silent=True`` stores the movements but creates no Alert and sends no
         notification: used for the INITIAL load of a case whose historic
@@ -1347,6 +1359,8 @@ class SyncService:
             .filter(Movement.case_id == case_id)
             .all()
         }
+        if loaded is not None:
+            loaded.extend(existing_movements.values())
 
         # One service for every movement of this call (it used to be a new one
         # per movement). Emails accumulate in it; if we own it, it is flushed
@@ -3482,6 +3496,9 @@ async def detect_and_sync_movements(
 
             new_count = 0
             alert_count = 0
+            # Every stored row the upserts load, reused by the reconciliation (S5).
+            stored_movements: list = []
+            stored_litigantes: list = []
 
             # 1. Sync movements (with shared budget).
             if scraped_movements:
@@ -3490,6 +3507,7 @@ async def detect_and_sync_movements(
                     scraped_movements=scraped_movements,
                     budget=shared_budget,
                     notification_svc=notification_svc,
+                    loaded=stored_movements,
                 )
                 logger.info(
                     "detect_and_sync_movements: %s → %d new movements, %d alerts",
@@ -3517,11 +3535,26 @@ async def detect_and_sync_movements(
                     webhooks=case_webhooks,
                     notification_svc=notification_svc,
                     budget=shared_budget,
+                    loaded=stored_litigantes if spec is SPEC_LITIGANTE else None,
                 )
                 if spec is SPEC_LITIGANTE:
                     clear_patrocinio_if_firm_litigante(db, db_case)
                 if spec is SPEC_ESCRITO:
                     escrito_rows = synced
+
+            # 2b. Reconcile against this verified detail (S5): rows the case had
+            # that it lacks are foreign. Before the documents and the deadline/
+            # matriz recompute, so both see the cleaned case. expire_on_commit is
+            # off here, so the rows the upserts loaded are still fresh (no query).
+            from app.services.reconciliacion_tribunal import reconciliar_caso
+
+            reconciliar_caso(
+                db,
+                db_case,
+                detail,
+                movimientos=stored_movements if scraped_movements else None,
+                litigantes=stored_litigantes,
+            )
 
             # 3. Persist document tokens (Slice 1 — S1-T13).
             # Must run after sync_movements so that Movement rows exist for
@@ -4129,6 +4162,7 @@ async def sync_via_consulta(
 
             if not dry_run:
                 shared_budget = NotifyBudget.from_settings()
+                stored_movements: list = []
 
                 if scraped_movements:
                     new_count, alert_count = sync_svc.sync_movements(
@@ -4136,6 +4170,7 @@ async def sync_via_consulta(
                         scraped_movements=scraped_movements,
                         budget=shared_budget,
                         notification_svc=notification_svc,
+                        loaded=stored_movements,
                     )
                     created_movements += new_count
                     alerts_created += alert_count
@@ -4145,6 +4180,7 @@ async def sync_via_consulta(
                     )
 
                 escrito_rows = None
+                stored_litigantes: list = []
                 for entity_list, spec in [
                     (detail.litigantes, SPEC_LITIGANTE),
                     (detail.notificaciones, SPEC_NOTIFICACION),
@@ -4155,11 +4191,25 @@ async def sync_via_consulta(
                         db, int(case.id), entity_list, spec,
                         case=case, lawyer=lawyer, webhooks=webhooks,
                         notification_svc=notification_svc, budget=shared_budget,
+                        loaded=stored_litigantes if spec is SPEC_LITIGANTE else None,
                     )
                     if spec is SPEC_LITIGANTE:
                         clear_patrocinio_if_firm_litigante(db, case)
                     if spec is SPEC_ESCRITO:
                         escrito_rows = synced
+
+                # Reconcile against this verified detail (S5), before the documents
+                # and the recompute (sync_movements committed and expired the rows
+                # it loaded; the reconciliation reloads them with one query).
+                from app.services.reconciliacion_tribunal import reconciliar_caso
+
+                reconciliar_caso(
+                    db,
+                    case,
+                    detail,
+                    movimientos=stored_movements if scraped_movements else None,
+                    litigantes=stored_litigantes,
+                )
 
                 persisted_docs = DocumentPersistenceService().persist_from_detail(
                     detail, int(case.id), db, escrito_rows=escrito_rows

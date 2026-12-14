@@ -11,7 +11,7 @@ from app.api.deps import get_db, require_admin
 from app.models.lawyer import Lawyer
 from app.models.pjud_request_count import PjudRequestCount
 from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkToken
-from app.services import app_settings, estacion_reinicio
+from app.services import app_settings, estacion_reinicio, reconciliacion_tribunal
 from app.services.egress_guard import parse_entry
 from app.services.pjud_metrics import KIND_REQUEST
 
@@ -174,6 +174,37 @@ def rotar_link_demandas(rut: str = Depends(require_admin), db: Session = Depends
     )
     db.commit()
     return {"token": token}
+
+
+class ModoReconciliacion(BaseModel):
+    modo: str
+
+
+@router.get("/reconciliacion-tribunal")
+def estado_reconciliacion(_: str = Depends(require_admin), db: Session = Depends(get_db)):
+    """Switch ``reconciliar_por_tribunal`` (S5.2) and the per-mode totals; braked cases listed apart."""
+    return reconciliacion_tribunal.resumen(db)
+
+
+@router.put("/reconciliacion-tribunal", response_model=ModoReconciliacion)
+def put_modo_reconciliacion(
+    body: ModoReconciliacion, _: str = Depends(require_admin), db: Session = Depends(get_db)
+):
+    """``dry_run`` (count only) or ``on`` (remove with backup). Anything else: 422, nothing saved."""
+    try:
+        reconciliacion_tribunal.set_modo(db, body.modo)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    return {"modo": body.modo}
+
+
+@router.post("/reconciliacion-tribunal/priorizar-incorporadas")
+def priorizar_incorporadas(_: str = Depends(require_admin), db: Session = Depends(get_db)):
+    """S5.3, one shot: cases incorporated from Sysgal go first in the detail rotation."""
+    result = reconciliacion_tribunal.priorizar_incorporadas(db)
+    db.commit()
+    return result
 
 
 @router.delete("/demandas-publicas/link", status_code=204)

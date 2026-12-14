@@ -47,6 +47,13 @@ KEY_IPS_AUTO = "estacion_ips_auto"
 #: until Carla confirms the data use. Never affects the screen endpoints (they never return RUTs).
 KEY_DEMANDAS_RUT_EN_EXCEL = "demandas_publicas_rut_en_excel"
 
+#: Reconciliation by tribunal (S5; text setting): "on" removes the rows a verified PJUD detail
+#: lacks; absent or anything else = dry run (count only). Read through
+#: app/services/reconciliacion_tribunal.py, written by the admin endpoint.
+KEY_RECONCILIAR_POR_TRIBUNAL = "reconciliar_por_tribunal"
+#: ISO time (UTC) the one-shot S5.3 re-prioritization of Sysgal-incorporated cases ran; absent = never.
+KEY_INCORPORADAS_PRIORIZADAS = "reconciliar_incorporadas_priorizadas_at"
+
 DEFAULT_POR_DIA = 0  # 0 = OFF
 DEFAULT_POR_HORA = 10
 
