@@ -9,6 +9,7 @@ from app.config import settings
 from app.models.busqueda_publica import BusquedaPublica
 from app.models.tribunal_publico import TribunalPublico
 from app.workers import sync_scheduler as ss
+from tests.services.test_pjud_busqueda_fecha import almacen_en_memoria  # noqa: F401 — PDFs to memory, never to disk
 
 NOW = datetime(2026, 11, 25, 9, 0)
 
@@ -424,9 +425,10 @@ async def test_causa_pending_backfill_triggers_a_run(db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hecho", ["demandas-publicas/1.pdf", ""], ids=["stored", "marked-unreadable"])
-async def test_causa_without_a_stored_pdf_triggers_a_run_only_when_requested(db, hecho):
-    """S29.1/S29.3 (was S27.4's "a causa with RUTs but no stored PDF is backfill work"): such a causa
-    is work only once its PDF is requested, until the PDF is stored or marked ("") as unreadable."""
+async def test_confirmed_causa_without_a_stored_pdf_triggers_a_run_until_stored_or_marked(db, hecho):
+    """S30.1 (was S29.1 "only when requested"): a confirmed causa without a stored PDF is work of the
+    automatic PDF queue, requested or not, until its PDF is stored or marked ("") as unreadable; a
+    causa inside its S30.4 backoff is not work until the backoff ends."""
     from app.models.demanda_publica import DemandaPublica
 
     _catalogo(db)
@@ -435,16 +437,40 @@ async def test_causa_without_a_stored_pdf_triggers_a_run_only_when_requested(db,
                           pjud_doc_token="T.T.T", texto_demanda="texto"))
     db.commit()
     run, _ = await _hook(db)
+    run.assert_awaited_once()
+    d = db.query(DemandaPublica).one()
+    d.pdf_intentos, d.pdf_reintento_at = 1, datetime.utcnow() + timedelta(hours=1)
+    db.commit()
+    run, _ = await _hook(db)
     run.assert_not_called()
-    db.query(DemandaPublica).one().pdf_solicitado_at = datetime(2026, 11, 25, 8, 0)
+    d.pdf_reintento_at = datetime.utcnow() - timedelta(minutes=1)
     db.commit()
     run, _ = await _hook(db)
     run.assert_awaited_once()
-    d = db.query(DemandaPublica).one()
-    d.pdf_storage_key, d.pdf_solicitado_at = hecho, None
+    d.pdf_storage_key = hecho
     db.commit()
     run, _ = await _hook(db)
     run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_automatic_pdf_work_waits_for_the_pjud_pause_and_tracking_health(db, monkeypatch):
+    """S30.3: the automatic queue sits behind the PJUD block pause and the tracking-health gate."""
+    from app.models.demanda_publica import DemandaPublica
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    db.add(DemandaPublica(rol="C-3-2026", tribunal="A", caratulado="x", fecha_ingreso=date(2026, 11, 1),
+                          litigantes=[], partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}]))
+    db.commit()
+    with patch.object(ss, "_pjud_en_pausa", return_value=True):
+        run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
+    monkeypatch.setattr(svc, "seguimiento_fallando", lambda _db: True)
+    run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -589,6 +615,77 @@ async def test_run_does_not_confirm_when_tracking_started_failing(db, monkeypatc
         return {}
 
     monkeypatch.setattr(svc, "confirmar_pendientes", fake_confirmar)
+    monkeypatch.setattr(svc, "seguimiento_fallando", lambda _db: True)
+    scraper, driver = _fakes(calls)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        await ss._run_publico_busqueda(db)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_run_serves_confirmation_and_requests_before_the_automatic_pdf_queue(db, monkeypatch):
+    """S30.3: in one run, the S29 queue (por_confirmar + manual requests) goes first; the automatic
+    PDF queue follows in the same browser only once nothing is left to confirm or request."""
+    from app.models.demanda_publica import CONFIRMADA, POR_CONFIRMAR, DemandaPublica
+    from app.services import pjud_busqueda_fecha as svc
+    from tests.services.test_pjud_busqueda_fecha import TRIB
+    from tests.services.test_pjud_busqueda_pdf_pedido import RUTS, Registro
+
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
+    monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "TEXTO")
+    db.add(TribunalPublico(value="259", nombre=TRIB, actualizado_at=datetime.utcnow()))
+    d25 = date(2026, 11, 25)
+    db.add_all([
+        DemandaPublica(rol="C-1002-2026", tribunal=TRIB, caratulado="x", fecha_ingreso=d25, litigantes=[],
+                       partes_rut=RUTS, estado_confirmacion=CONFIRMADA),  # automatic
+        DemandaPublica(rol="C-1003-2026", tribunal=TRIB, caratulado="x", fecha_ingreso=d25, litigantes=[],
+                       partes_rut=RUTS, estado_confirmacion=CONFIRMADA,
+                       pdf_solicitado_at=datetime(2026, 11, 25, 8, 0)),  # requested (S29)
+        DemandaPublica(rol="C-1004-2026", tribunal=TRIB, caratulado="x", fecha_ingreso=date(2026, 11, 24),
+                       litigantes=[], estado_confirmacion=POR_CONFIRMAR),  # candidate
+    ])
+    db.commit()
+    drv = Registro()
+
+    class FakeScraper:
+        def __init__(self, headless=True):
+            pass
+
+        async def open_public_page(self):
+            return object()
+
+        async def stop(self):
+            pass
+
+    with patch("app.scrapper.pjud.civil.CivilScraper", FakeScraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", lambda page: drv):
+        stats = await ss._run_publico_busqueda(db)
+    modales = [e for e in drv.eventos if e.startswith("modal:")]
+    assert modales == ["modal:C-1003-2026", "modal:C-1004-2026", "modal:C-1002-2026"]
+    assert stats["confirmacion"]["pdfs"] == 1 and stats["pdf_automatico"]["pdfs"] == 1
+    db.expire_all()
+    assert all(d.pdf_storage_key for d in db.query(DemandaPublica).filter(DemandaPublica.rol != "C-1004-2026"))
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_start_the_automatic_queue_when_tracking_started_failing(db, monkeypatch):
+    from app.models.demanda_publica import DemandaPublica
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    db.add(DemandaPublica(rol="C-3-2026", tribunal="A", caratulado="x", fecha_ingreso=date(2026, 11, 1),
+                          litigantes=[], partes_rut=[{"rol": "DDO.", "nombre": "N", "rut": "1-9"}]))
+    db.commit()
+    calls = []
+
+    async def fake_auto(_db, driver, **kw):
+        calls.append("auto")
+        return {}
+
+    monkeypatch.setattr(svc, "descargar_pdfs_automaticos", fake_auto)
     monkeypatch.setattr(svc, "seguimiento_fallando", lambda _db: True)
     scraper, driver = _fakes(calls)
     with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
