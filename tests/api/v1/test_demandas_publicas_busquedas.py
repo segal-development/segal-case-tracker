@@ -315,13 +315,21 @@ def test_detail_of_a_con_abogado_causa_is_404(client, db, link):
     assert client.get(f"{BASE}{TOKEN}/{ok.id}").json()["estado_confirmacion"] == "por_confirmar"
 
 
-def test_export_carries_estado_never_con_abogado_and_filters(client, db, link):
+def test_export_never_con_abogado_and_filters(client, db, link):
+    """S31.1 drops the Estado column (S28.4); con_abogado stays out and the filter still applies.
+
+    The export has no ROL column, so rows are told apart by the names: only a ``por_confirmar``
+    candidate takes its names from the carátula ("A / B"); the confirmed row has no litigantes.
+    """
     b = _b3(db)
-    items = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id}).json()["items"]
-    assert {i["rol"]: i["estado_confirmacion"] for i in items} == {
-        "C-1-2026": "confirmada_sin_abogado", "C-2-2026": "por_confirmar", "C-3-2026": "por_confirmar"}
-    solo = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id, "estado_confirmacion": "por_confirmar"})
-    assert sorted(i["rol"] for i in solo.json()["items"]) == ["C-2-2026", "C-3-2026"]
+
+    def nombres(**extra):
+        r = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id, **extra})
+        return sorted(i["NOMBRE DEMANDADO"] for i in r.json()["items"])
+
+    assert nombres() == ["", "B", "B"]  # 4 linked, the con_abogado one is never exported
+    assert nombres(estado_confirmacion="por_confirmar") == ["B", "B"]
+    assert nombres(estado_confirmacion="confirmadas") == [""]
 
 
 def test_export_of_a_candidate_takes_the_party_names_from_the_caratula(client, db, link):
@@ -330,8 +338,8 @@ def test_export_of_a_candidate_takes_the_party_names_from_the_caratula(client, d
     db.commit()
     _estado_dem(db, b, "C-1-2026", "por_confirmar", caratulado="BANCO EJEMPLO S.A./PERSONA INVENTADA")
     item = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id}).json()["items"][0]
-    assert (item["nombre_demandante"], item["nombre_demandado"]) == ("BANCO EJEMPLO S.A.", "PERSONA INVENTADA")
-    assert (item["rut_demandante"], item["rut_demandado"]) == ("", "")
+    assert (item["NOMBRE DEMANDANTE"], item["NOMBRE DEMANDADO"]) == ("BANCO EJEMPLO S.A.", "PERSONA INVENTADA")
+    assert (item["RUT DEMANDANTE"], item["RUT DEMANDADO"], item["DV DEMANDADO"]) == ("", "", "")
 
 
 def test_create_accepts_priorities_cleaned(client, db, link, catalogo):

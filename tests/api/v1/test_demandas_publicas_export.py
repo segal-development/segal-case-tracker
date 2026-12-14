@@ -14,6 +14,10 @@ BASE = "/api/v1/publico/demandas/"
 TOKEN = "tok-secret-value-for-tests"
 CREADA = datetime(2026, 11, 30, 10, 0)
 INVALID = {"detail": "Link no válido."}
+# S31.1: the extractor's "Listado" columns (supersedes the S16/S24 item fields).
+COLUMNAS = [
+    "RUT DEMANDADO", "DV DEMANDADO", "NOMBRE DEMANDADO", "RUT DEMANDANTE", "NOMBRE DEMANDANTE", "URL PDF", "MONTO",
+]
 
 
 @pytest.fixture
@@ -32,8 +36,10 @@ def _busq(db, estado="lista"):
 
 
 def _dem(db, rol, b=None, fecha=date(2026, 11, 1), encontrada=None, texto="texto", tribunal="T"):
+    # The demandado is named after the ROL so a row can be told apart: S31 exports no ROL column.
     d = DemandaPublica(
-        rol=rol, tribunal=tribunal, caratulado=f"A / {rol}", fecha_ingreso=fecha, litigantes=[],
+        rol=rol, tribunal=tribunal, caratulado=f"A / {rol}", fecha_ingreso=fecha,
+        litigantes=[{"participante": "DDO.", "persona": "NATURAL", "nombre": rol}],
         encontrada_at=encontrada or CREADA + timedelta(minutes=1), texto_demanda=texto,
     )
     db.add(d)
@@ -48,6 +54,10 @@ def _export(client, b, token=TOKEN):
     return client.get(f"{BASE}{token}/export?busqueda_id={b.id}")
 
 
+def _nombres(r):
+    return [i["NOMBRE DEMANDADO"] for i in r.json()["items"]]
+
+
 def test_returns_every_item_beyond_50_without_paging(client, db, link):
     b = _busq(db)
     for i in range(55):
@@ -55,22 +65,19 @@ def test_returns_every_item_beyond_50_without_paging(client, db, link):
     r = _export(client, b)
     assert r.status_code == 200
     assert len(r.json()["items"]) == 55
-    assert set(r.json()) == {"items"}
+    assert set(r.json()) == {"hoja", "columnas", "items"}  # S31.1: sheet + columns, no paging fields
 
 
-def test_item_fields_and_texto_included(client, db, link):
+def test_item_has_only_the_listado_columns_and_never_the_texto(client, db, link):
+    """S31.1 supersedes S16/S24/S28.4/S29.4: no fecha, rol, tribunal, carátula, texto, estado or pdf_estado."""
     b = _busq(db)
     _dem(db, "C-1-2026", b, texto="x" * 40000, tribunal="1º Juzgado")
-    item = _export(client, b).json()["items"][0]
-    assert item == {
-        "fecha_ingreso": "2026-11-01", "rol": "C-1-2026", "tribunal": "1º Juzgado",
-        "caratulado": "A / C-1-2026", "nueva": True, "texto_demanda": "x" * 40000,
-        # S24 columns: empty/None when nothing was captured
-        "rut_demandado": "", "nombre_demandado": "", "rut_demandante": "", "nombre_demandante": "",
-        "url_pdf": None, "monto": None,
-        "estado_confirmacion": "confirmada_sin_abogado",  # S28.4
-        "pdf_estado": None,  # S29.4: not requested
-    }
+    r = _export(client, b)
+    assert r.json()["items"] == [{
+        "RUT DEMANDADO": "", "DV DEMANDADO": "", "NOMBRE DEMANDADO": "C-1-2026",
+        "RUT DEMANDANTE": "", "NOMBRE DEMANDANTE": "", "URL PDF": "", "MONTO": "0",
+    }]
+    assert "x" * 100 not in r.text
 
 
 def test_orders_fecha_ingreso_desc_then_rol(client, db, link):
@@ -79,22 +86,21 @@ def test_orders_fecha_ingreso_desc_then_rol(client, db, link):
     _dem(db, "C-9-2026", b, fecha=date(2026, 11, 2))
     _dem(db, "C-1-2026", b, fecha=date(2026, 11, 1))
     _dem(db, "C-5-2026", b, fecha=date(2026, 11, 2))
-    roles = [i["rol"] for i in _export(client, b).json()["items"]]
-    assert roles == ["C-5-2026", "C-9-2026", "C-1-2026", "C-2-2026"]
+    assert _nombres(_export(client, b)) == ["C-5-2026", "C-9-2026", "C-1-2026", "C-2-2026"]
 
 
-def test_only_demandas_linked_to_that_search_and_nueva_rule(client, db, link):
+def test_only_demandas_linked_to_that_search(client, db, link):
+    # S31.1 drops the ``nueva`` field from the export; the list endpoint keeps it (S14).
     b = _busq(db)
     otra = _busq(db)
     _dem(db, "C-1-2026", b)
     _dem(db, "C-2-2026", b, encontrada=CREADA - timedelta(days=2))  # linked, found earlier
     _dem(db, "C-3-2026", otra)
-    items = {i["rol"]: i["nueva"] for i in _export(client, b).json()["items"]}
-    assert items == {"C-1-2026": True, "C-2-2026": False}
+    assert sorted(_nombres(_export(client, b))) == ["C-1-2026", "C-2-2026"]
 
 
 def test_empty_search_returns_empty_items(client, db, link):
-    assert _export(client, _busq(db)).json() == {"items": []}
+    assert _export(client, _busq(db)).json() == {"hoja": "Listado", "columnas": COLUMNAS, "items": []}
 
 
 def test_headers(client, db, link):
@@ -184,7 +190,7 @@ def test_export_respects_the_screen_filters(client, db, link):
     def roles(qs):
         r = client.get(f"{BASE}{TOKEN}/export?busqueda_id={b.id}&{qs}")
         assert r.status_code == 200
-        return sorted(i["rol"] for i in r.json()["items"])
+        return sorted(_nombres(r))
 
     assert roles("desde=2026-01-05&hasta=2026-01-05") == ["C-1-2026", "C-3-2026"]
     assert roles("q=arica") == ["C-2-2026", "C-3-2026"]

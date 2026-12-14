@@ -131,7 +131,8 @@ def test_list_and_detail_items_carry_pdf_estado(client, db):
         assert client.get(f"{BASE}{TOKEN}/{d.id}").json()["pdf_estado"] == estado
 
 
-def test_export_items_carry_pdf_estado_and_url_pdf_and_monto_only_when_available(client, db):
+def test_export_url_pdf_and_monto_only_when_available(client, db):
+    """S31.1 drops ``pdf_estado`` from the export (list and detail keep it, above); S31.4 MONTO is text, 0 if unknown."""
     filas = _cuatro(db)
     b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["1"], estado="lista",
                         creada_at=datetime(2026, 11, 30))
@@ -140,15 +141,14 @@ def test_export_items_carry_pdf_estado_and_url_pdf_and_monto_only_when_available
     for d in filas.values():
         db.add(BusquedaPublicaDemanda(busqueda_id=b.id, demanda_id=d.id))
     db.commit()
-    items = {i["rol"]: i for i in client.get(f"{BASE}{TOKEN}/export?busqueda_id={b.id}").json()["items"]}
-    assert {i["rol"]: i["pdf_estado"] for i in items.values()} == {
-        "C-1-2026": "disponible", "C-2-2026": "pedido", "C-3-2026": "no_disponible", "C-4-2026": None,
-    }
+    items = client.get(f"{BASE}{TOKEN}/export?busqueda_id={b.id}").json()["items"]
+    assert len(items) == 4
+    con_url = [i for i in items if i["URL PDF"]]
     d1 = filas["disponible"]
-    assert items["C-1-2026"]["url_pdf"].endswith(f"/api/v1/publico/demandas/{TOKEN}/pdf/{d1.id}")
-    assert items["C-1-2026"]["monto"] == 1500000
-    for rol in ("C-2-2026", "C-3-2026", "C-4-2026"):
-        assert (items[rol]["url_pdf"], items[rol]["monto"]) == (None, None)
+    assert len(con_url) == 1  # only the stored one; pedido, no_disponible and null have no link
+    assert con_url[0]["URL PDF"].endswith(f"/api/v1/publico/demandas/{TOKEN}/pdf/{d1.id}")
+    assert con_url[0]["MONTO"] == "1500000"
+    assert [(i["URL PDF"], i["MONTO"]) for i in items if not i["URL PDF"]] == [("", "0")] * 3
 
 
 def test_requests_beyond_the_cap_are_429_and_change_nothing(client, db, monkeypatch):

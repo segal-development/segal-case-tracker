@@ -160,7 +160,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 ## Tasks
 
-- [ ] **T31** — S31.1–S31.5 backend: export in the extractor's 7-column format, tests.
+- [x] **T31** — S31.1–S31.5 backend: export in the extractor's 7-column format, tests.
 
 - [x] **T30** — S30.1–S30.5 backend: automatic PDF queue after confirmation (lowest priority), backfill of existing confirmed rows, retry backoff, tests.
 
@@ -394,3 +394,9 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **pdf_estado unchanged:** an automatic row reads null until stored. "Traer PDF" still moves it to the manual queue.
   - **Changed test:** the S29.1 scheduler test "triggers a run only when requested" now states S30.1: a confirmed row without a PDF triggers a run until stored or marked, except during its backoff.
 - L34 (14/12, Carlos via Marcelo): "para hacerlo mas rapido y se entienda, este excel es el que debe entregar . direccion - comuna y materia no" — reference ListadoPdfs_2026-10-02.xlsx (structure measured without personal data: 10 columns; dirección, comuna and materia dropped; RUT demandado split from its DV, RUT demandante joined with its DV; MONTO is digits as text with 0 when unknown; one row per PDF).
+- **L35 (14/12, T31 built; backend only, not deployed):**
+  - **Export contract:** `GET /{token}/export` now returns `{hoja: "Listado", columnas: [7 headers], items: [...]}`. Each item has exactly the 7 S31.1 headers as keys, in order, and every value is a string. The S16/S24/S28.4/S29.4 item fields are gone from the export: fecha_ingreso, rol, tribunal, caratulado, nueva, texto_demanda, estado_confirmacion and pdf_estado. The list and detail endpoints keep `nueva`, `estado_confirmacion` and `pdf_estado`.
+  - **RUT:** dots and spaces are removed, then the value must match `^\d{1,8}-?[\dK]$` (DV uppercased). Anything else gives empty RUT cells and is never guessed. The names come from the litigantes (a `por_confirmar` candidate takes them from its carátula, S28.1). The RUTs come from `partes_rut`, only while the switch is exactly 1.
+  - **Helpers:** `demanda_estructura.fila_listado`, `separar_rut`, `HOJA_LISTADO` and `COLUMNAS_LISTADO`. `partes_para_excel` stays, used only by its own service tests.
+  - **Changed tests:** the API export tests and `test_pjud_busqueda_rapida::test_export_and_viewer_work_with_rows_without_a_stored_pdf` now assert the S31 keys. The filter and con_abogado assertions are kept; rows are matched by name or by URL, since the export has no ROL column.
+  - **Deploy order:** the front (`DescargarExcelBtn.tsx`) must read `hoja`/`columnas`/`items` and must ship before the backend. Today it maps the old keys into the S24 headers and the sheet "Causas", so a backend-first deploy downloads a mostly empty Excel. Its tests pin the old columns: `DemandasPublicas.progreso.test.tsx`, `DemandasPublicas.confirmacion.test.tsx`.
