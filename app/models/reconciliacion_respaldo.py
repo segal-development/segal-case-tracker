@@ -6,7 +6,8 @@ that depended on such a movement), so it can be restored. Written in the same tr
 delete. No foreign key to ``cases``: a backup must outlive the case.
 
 ``ReconciliacionConteo`` holds the latest reconciliation outcome per case (dry run or applied):
-what would be / was removed, and whether the brake stopped it. Read by the admin endpoint. Also no
+what would be / was removed (counts and a bounded list of the rows), and whether the brake stopped
+it. A later clean verified fetch clears it to zeros. Read by the admin endpoint. Also no
 foreign key: case merges re-point every FK to ``cases`` and these counters are only a report.
 """
 
@@ -43,6 +44,11 @@ class ReconciliacionConteo(Base):
     movimientos_retenidos = Column(Integer, nullable=False, default=0, server_default=text("0"))
     # Absent movements of a multi-cuaderno detail (not verifiable, never removed).
     movimientos_sin_verificar = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    # Movements kept because the detail has a same-folio, same-date twin with other text (S6.1).
+    movimientos_deriva = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    # Rows that would be / were removed (S6.2), bounded: {"movimientos": [{id, folio, fecha}],
+    # "litigantes": [{id, participante}], "truncado": bool}. NULL when there is none.
+    filas = Column(JSON(none_as_null=True), nullable=True)
     frenado = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     motivo_freno = Column(String(60), nullable=True)
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
