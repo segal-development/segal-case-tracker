@@ -197,9 +197,9 @@ async def test_export_and_viewer_work_with_rows_without_a_stored_pdf(db, client)
     b = db.query(BP).one()
     r = client.get(f"/api/v1/publico/demandas/{tok}/export?busqueda_id={b.id}")
     assert r.status_code == 200
-    items = {i["rol"]: i for i in r.json()["items"]}
-    assert items["C-1002-2026"]["monto"] is None and items["C-1002-2026"]["texto_demanda"] is None
-    assert items["C-1002-2026"]["url_pdf"] is None and items["C-1002-2026"]["nombre_demandado"]
+    items = r.json()["items"]
+    assert items and all(i["URL PDF"] == "" and i["MONTO"] == "0" for i in items)
+    assert all(i["NOMBRE DEMANDADO"] for i in items)
     d = _dem(db, "C-1002-2026")
     v = client.get(f"/api/v1/publico/demandas/{tok}/{d.id}")
     assert v.status_code == 200 and v.json()["petitorio"] == [] and v.json()["texto_demanda"] is None

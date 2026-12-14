@@ -407,10 +407,8 @@ def exportar_demandas(
 ):
     _no_index(response)
     _validate_token(db, token)
-    creada_at = db.query(BusquedaPublica.creada_at).filter(BusquedaPublica.id == busqueda_id).first()
-    if creada_at is None:
+    if db.query(BusquedaPublica.id).filter(BusquedaPublica.id == busqueda_id).first() is None:
         raise HTTPException(status_code=404, detail=BUSQUEDA_NO_ENCONTRADA, headers=_HEADERS)
-    creada = creada_at[0]
     con_rut = app_settings.get_int(db, app_settings.KEY_DEMANDAS_RUT_EN_EXCEL, 0) == 1
     base = (settings.PUBLICO_API_BASE_URL or str(request.base_url)).rstrip("/")
     # L31: the Excel downloads exactly what the screen shows (same filters as the list).
@@ -425,26 +423,22 @@ def exportar_demandas(
     elif estado == "vistas":
         query = query.filter(DemandaPublica.vista_at.isnot(None))
     rows = query.order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.rol).all()
+    # S31: the extractor's "Listado" sheet, exactly these 7 text columns, one row per causa.
     return {
+        "hoja": de.HOJA_LISTADO,
+        "columnas": list(de.COLUMNAS_LISTADO),
         "items": [
-            {
-                "fecha_ingreso": d.fecha_ingreso,
-                "rol": d.rol,
-                "tribunal": d.tribunal,
-                "caratulado": de.caratula_completa(d.caratulado, d.litigantes),
-                "nueva": d.encontrada_at is not None and d.encontrada_at >= creada,
-                "texto_demanda": d.texto_demanda,
+            de.fila_listado(
                 # S28.1: a candidate not confirmed yet has no litigantes: names from its carátula.
-                **de.partes_para_excel(
-                    d.litigantes or _desde_caratula(d), d.partes_rut, con_rut=con_rut
-                ),
-                "url_pdf": f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pdf_storage_key else None,
-                "monto": d.monto,
-                "estado_confirmacion": d.estado_confirmacion,
-                "pdf_estado": pdf_estado(d),  # S29.4
-            }
+                d.litigantes or _desde_caratula(d),
+                d.partes_rut,
+                con_rut=con_rut,
+                # S27.2: the link only when the PDF is stored.
+                url_pdf=f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pdf_storage_key else None,
+                monto=d.monto,
+            )
             for d in rows
-        ]
+        ],
     }
 
 

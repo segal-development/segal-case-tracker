@@ -1,4 +1,4 @@
-"""S24 export columns + RUT switch, no RUT on screen endpoints; S27.2 /pdf/{id} serves the stored PDF."""
+"""S24/S31 export columns + RUT switch, no RUT on screen endpoints; S27.2 /pdf/{id} serves the stored PDF."""
 import hashlib
 from datetime import date, datetime
 
@@ -27,7 +27,10 @@ RUTS = [
     {"rol": "DDO.", "nombre": "FICTICIO UNO", "rut": RUT_DDO},
     {"rol": "DDO.", "nombre": "FICTICIO DOS", "rut": "77777777-7"},
 ]
-COLUMNAS = ["rut_demandado", "nombre_demandado", "rut_demandante", "nombre_demandante", "url_pdf", "monto", "rol", "tribunal"]
+# S31.1 replaces the S24 nine columns.
+COLUMNAS = [
+    "RUT DEMANDADO", "DV DEMANDADO", "NOMBRE DEMANDADO", "RUT DEMANDANTE", "NOMBRE DEMANDANTE", "URL PDF", "MONTO",
+]
 
 
 @pytest.fixture(autouse=True)
@@ -83,24 +86,24 @@ def test_switch_key_constant():
     assert app_settings.KEY_DEMANDAS_RUT_EN_EXCEL == "demandas_publicas_rut_en_excel"
 
 
-def test_export_has_the_nine_columns(client, db, monkeypatch):
+def test_export_has_the_listado_columns(client, db, monkeypatch):
+    """S31.1–S31.3: first party only (no " / " join), RUT demandado split from its DV, demandante joined."""
     monkeypatch.setattr(settings, "PUBLICO_API_BASE_URL", "https://api.example.test/", raising=False)
     d = _dem(db)
     _switch(db, 1)
     item = _item(client, _con_busqueda(db, d))
-    assert item["rut_demandado"] == f"{RUT_DDO} / 77777777-7"
-    assert item["nombre_demandado"] == "FICTICIO UNO / FICTICIO DOS"
-    assert item["rut_demandante"] == RUT_DTE and item["nombre_demandante"] == "BANCO EJEMPLO S.A."
-    assert item["url_pdf"] == f"https://api.example.test/api/v1/publico/demandas/{TOKEN}/pdf/{d.id}"
-    assert item["monto"] == 1500000
-    assert (item["rol"], item["tribunal"], item["fecha_ingreso"]) == ("C-1-2026", "1º Juzgado", "2026-11-01")
-    assert all(c in item for c in COLUMNAS)
+    assert (item["RUT DEMANDADO"], item["DV DEMANDADO"]) == ("66666666", "6")
+    assert item["NOMBRE DEMANDADO"] == "FICTICIO UNO"
+    assert item["RUT DEMANDANTE"] == "333333333" and item["NOMBRE DEMANDANTE"] == "BANCO EJEMPLO S.A."
+    assert item["URL PDF"] == f"https://api.example.test/api/v1/publico/demandas/{TOKEN}/pdf/{d.id}"
+    assert item["MONTO"] == "1500000"
+    assert list(item) == COLUMNAS
 
 
 def test_export_url_falls_back_to_request_base(client, db, monkeypatch):
     monkeypatch.setattr(settings, "PUBLICO_API_BASE_URL", "", raising=False)
     d = _dem(db)
-    url = _item(client, _con_busqueda(db, d))["url_pdf"]
+    url = _item(client, _con_busqueda(db, d))["URL PDF"]
     assert url.endswith(f"/api/v1/publico/demandas/{TOKEN}/pdf/{d.id}") and url.startswith("http")
 
 
@@ -110,8 +113,8 @@ def test_ruts_empty_unless_switch_is_exactly_1(client, db, valor):
     if valor is not None:
         _switch(db, valor)
     item = _item(client, _con_busqueda(db, d))
-    assert item["rut_demandado"] == "" and item["rut_demandante"] == ""
-    assert item["nombre_demandado"] == "FICTICIO UNO / FICTICIO DOS"  # columns exist, names stay
+    assert (item["RUT DEMANDADO"], item["DV DEMANDADO"], item["RUT DEMANDANTE"]) == ("", "", "")
+    assert list(item) == COLUMNAS and item["NOMBRE DEMANDADO"] == "FICTICIO UNO"  # columns exist, names stay
 
 
 @pytest.mark.parametrize("pdf", [None, ""], ids=["not-stored-yet", "marked-unreadable"])
@@ -119,7 +122,7 @@ def test_no_stored_pdf_means_empty_url_even_with_a_pjud_token(client, db, pdf):
     """S27.2: the export fills URL PDF only when the PDF is stored (the PJUD token expires in 1 h)."""
     d = _dem(db, monto=None, ruts=None, pdf=pdf)
     item = _item(client, _con_busqueda(db, d))
-    assert item["url_pdf"] is None and item["monto"] is None
+    assert item["URL PDF"] == "" and item["MONTO"] == "0"  # S31.4: text cells, 0 when unknown
 
 
 def test_export_never_contains_the_pjud_token(client, db):
