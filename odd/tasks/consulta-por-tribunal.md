@@ -10,7 +10,7 @@ On 14/12/2026 case C-10221-2026 of the 15º Juzgado Civil de Santiago (CAR S.A. 
 - S5 — Cleanup (separate task, after S1–S4 are deployed). Produce a dry-run list of affected cases. Then, after a backup, remove the litigantes, movements and documents that came from the wrong tribunal, and re-fetch with the fixed scraper.
 
 ## Tasks
-- [ ] T1 — S1–S4: code fix with tests (a fake search HTML with 3 tribunals for one ROL, the target being the 2nd; the ingest path with two same-ROL cases; mismatch guard).
+- [x] T1 — S1–S4: code fix with tests (a fake search HTML with 3 tribunals for one ROL, the target being the 2nd; the ingest path with two same-ROL cases; mismatch guard).
 - [ ] T2 — S5: affected-case report (dry run), backup, cleanup, refetch.
 
 ## Log

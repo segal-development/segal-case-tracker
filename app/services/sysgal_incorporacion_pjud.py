@@ -1,7 +1,8 @@
 """Consumer of the Sysgal incorporation queue (stage 2).
 
 Fetches each pending causa from the public PJUD consulta by ROL (through an injected
-``fetch(rol, corte)``) and creates the ``Case`` under the lawyer mapped from Sysgal, flagged
+``fetch(rol, corte, tribunal=, court_name=)``: the queue court's ``pjud_tribunal`` and name, so
+the consulta opens that court's causa and never a same-ROL one of another court) and creates the ``Case`` under the lawyer mapped from Sysgal, flagged
 ``patrocinio_pendiente``. The pace comes from the DB (``app_settings``) and is counted from the
 queue rows' own timestamps; a brake stops the run for the rest of the Chile day.
 
@@ -20,12 +21,14 @@ from sqlalchemy.orm import Session
 
 from app.models.case import Case
 from app.models.case_litigante import CaseLitigante
+from app.models.court import Court
 from app.models.sysgal_causa import SysgalCausa
 from app.models.sysgal_incorporacion import SysgalIncorporacion
 from app.models.sysgal_usuario import SysgalUsuario
 from app.models.webhook import Webhook
 from app.scrapper.pjud.exceptions import (
     ConsultaSessionExpired,
+    ConsultaTribunalMismatch,
     DetailEmptyError,
     InvalidCredentialsError,
     LoginPageError,
@@ -70,7 +73,8 @@ KIND_NO_ROL = "detalle sin ROL"
 KIND_OTHER = "error inesperado"
 KIND_LOGIN = "login rechazado por PJUD"
 
-Fetch = Callable[[str, int], Awaitable[Optional[Any]]]
+# fetch(rol, corte, *, tribunal: Optional[int], court_name: Optional[str]) -> detail | None
+Fetch = Callable[..., Awaitable[Any | None]]
 
 
 def _utc_naive(moment: datetime) -> datetime:
@@ -317,8 +321,16 @@ async def run_incorporacion(
             break
 
         attempts += 1
+        court = db.get(Court, court_id)
         try:
-            detail = await fetch(rol, corte)
+            detail = await fetch(rol, corte, tribunal=court.pjud_tribunal, court_name=court.name)
+        except ConsultaTribunalMismatch as exc:
+            # A detail of another court's same-ROL causa: not found, never stored.
+            logger.warning(
+                "Sysgal incorporacion: %s detail tribunal %r is not the queue court %r; not visible",
+                rol, exc.found, exc.expected,
+            )
+            detail = None
         except Exception as exc:  # noqa: BLE001 — classified; the message is never stored
             kind = _classify(exc)
             logger.warning(

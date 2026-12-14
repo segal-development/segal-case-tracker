@@ -377,6 +377,11 @@ def _maybe_take_avance_snapshot(db: Session) -> None:
         db.rollback()
         logger.exception("Avance cartera snapshot failed (non-fatal)")
 
+def _consulta_court(tribunal: Optional[int], court_name: Optional[str]) -> dict:
+    """consulta_by_rol kwargs for the expected court: its pjud_tribunal ("0" = all) and name."""
+    return {"tribunal": str(tribunal) if tribunal is not None else "0", "court_name": court_name}
+
+
 class _FirmConsulta:
     """Lazy firm Clave Única session + ``consulta_by_rol`` for the Sysgal incorporation.
 
@@ -410,16 +415,19 @@ class _FirmConsulta:
             await ctx.close()
         sc._page = None
 
-    async def fetch(self, rol: str, corte: int):
+    async def fetch(
+        self, rol: str, corte: int, tribunal: Optional[int] = None, court_name: Optional[str] = None
+    ):
         from app.scrapper.pjud.exceptions import ConsultaSessionExpired
 
+        court = _consulta_court(tribunal, court_name)
         if self._session is None:
             await self._login()
         try:
-            return await self._scraper.consulta_by_rol(self._session, rol, str(corte))
+            return await self._scraper.consulta_by_rol(self._session, rol, str(corte), **court)
         except ConsultaSessionExpired:
             await self._login()  # one re-login, as sync_via_consulta does
-            return await self._scraper.consulta_by_rol(self._session, rol, str(corte))
+            return await self._scraper.consulta_by_rol(self._session, rol, str(corte), **court)
 
     async def aclose(self) -> None:
         if self._scraper is not None:
@@ -470,20 +478,23 @@ class _LawyerSessionConsulta:
             await self._scraper.start()
         return self._scraper
 
-    async def fetch(self, rol: str, corte: int):
+    async def fetch(
+        self, rol: str, corte: int, tribunal: Optional[int] = None, court_name: Optional[str] = None
+    ):
         from app.scrapper.pjud.exceptions import ConsultaSessionExpired
 
+        court = _consulta_court(tribunal, court_name)
         session = await self._ensure_session()
         scraper = await self._ensure_scraper()
         try:
-            return await scraper.consulta_by_rol(session, rol, str(corte))
+            return await scraper.consulta_by_rol(session, rol, str(corte), **court)
         except ConsultaSessionExpired:
             fresh, reason = await _reauth(self._lawyer, self._store)  # one re-login
             self._db.commit()
             if fresh is None:
                 raise self._rejected(reason) from None
             self._session = fresh
-            return await scraper.consulta_by_rol(fresh, rol, str(corte))
+            return await scraper.consulta_by_rol(fresh, rol, str(corte), **court)
 
     async def aclose(self) -> None:
         if self._scraper is not None:

@@ -133,6 +133,7 @@ from app.services.document_persistence import DocumentPersistenceService
 from app.scrapper.pjud.exceptions import (
     CircuitOpenError,
     ConsultaSessionExpired,
+    ConsultaTribunalMismatch,
     SessionExpiredError,
     SessionNotAuthenticatedError,
     ShapeChallengeError,
@@ -2131,8 +2132,9 @@ def _pick_db_case_for_api_case(
     One lawyer can see the same ROL in several courts or cuadernos (separate
     rows since uq_cases_identity), so ROL alone can pick the wrong one. Still
     ONE query: the candidates come with their court name. Ranking: court match
-    first, then cuaderno match, then lowest id (also the fallback when nothing
-    matches, or when the api case carries no usable tribunal/cuaderno).
+    first, then cuaderno match, then lowest id. A single candidate is returned
+    as-is; with several candidates and none in the api case's tribunal (or no
+    usable tribunal) it returns None and logs: never another court's case.
     """
     from app.services.estado_diario_probe import normalize_court_name
 
@@ -2156,6 +2158,14 @@ def _pick_db_case_for_api_case(
         court_hit = bool(want_court) and normalize_court_name(court_name) == want_court
         proc_hit = bool(want_proc) and (case.procedure or "").strip().upper() == want_proc
         return (0 if court_hit else 1, 0 if proc_hit else 1)
+
+    if len(candidates) > 1 and not any(rank(c)[0] == 0 for c in candidates):
+        logger.warning(
+            "_pick_db_case_for_api_case: rol=%s lawyer=%s has %d cases and none is "
+            "in tribunal %r; skipping (never the lowest id of another court)",
+            normalized_rol, lawyer_id, len(candidates), tribunal,
+        )
+        return None
 
     # min() is stable: ties keep the lowest id (candidates are ordered by id).
     chosen = min(candidates, key=rank)[0]
@@ -3957,6 +3967,28 @@ async def detect_and_sync_movements(
     return movements_new, alerts_created, errors
 
 
+async def _consulta_case_detail(scraper, session, case, corte) -> Any | None:
+    """``consulta_by_rol`` for ``case`` restricted to its own court; None when not found.
+
+    The court's ``pjud_tribunal`` is posted when known (else "0") and its name lets
+    the scraper pick the right row and verify the detail. A detail of another
+    tribunal (ConsultaTribunalMismatch) is "not found": nothing of it is persisted.
+    """
+    court = case.court
+    tribunal = str(court.pjud_tribunal) if court.pjud_tribunal is not None else "0"
+    try:
+        return await scraper.consulta_by_rol(
+            session, case.rol, str(corte), tribunal=tribunal, court_name=court.name
+        )
+    except ConsultaTribunalMismatch as exc:
+        logger.warning(
+            "sync_via_consulta: rol=%s detail tribunal %r is not the case court %r; "
+            "treated as not found",
+            exc.rol, exc.found, exc.expected,
+        )
+        return None
+
+
 async def sync_via_consulta(
     db: Session,
     lawyer: Lawyer,
@@ -4029,7 +4061,7 @@ async def sync_via_consulta(
                 continue
 
             try:
-                detail = await scraper.consulta_by_rol(session, case.rol, str(corte))
+                detail = await _consulta_case_detail(scraper, session, case, corte)
             except ConsultaSessionExpired:
                 if reauth_callback is not None:
                     new_session = await reauth_callback()
@@ -4042,7 +4074,7 @@ async def sync_via_consulta(
                         continue
                     session = new_session
                     try:
-                        detail = await scraper.consulta_by_rol(session, case.rol, str(corte))
+                        detail = await _consulta_case_detail(scraper, session, case, corte)
                     except ConsultaSessionExpired:
                         logger.error(
                             "sync_via_consulta: session expired again after reauth for case %s",
