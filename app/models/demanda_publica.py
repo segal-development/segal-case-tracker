@@ -85,3 +85,7 @@ class DemandaPublica(Base):
     # PDF (S29.1); the station reads requested ones first, oldest first, and clears this once the PDF is
     # stored or marked "" (S29.3). NULL = not requested (or the request was served).
     pdf_solicitado_at = Column(DateTime, nullable=True)
+    # S30.4: backoff of the automatic PDF queue. ``pdf_intentos`` = consecutive failed automatic reads;
+    # ``pdf_reintento_at`` (naive UTC) = not retried automatically before this. Both reset once stored.
+    pdf_intentos = Column(Integer, nullable=False, default=0, server_default="0")
+    pdf_reintento_at = Column(DateTime, nullable=True)

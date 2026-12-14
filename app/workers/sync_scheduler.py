@@ -621,7 +621,8 @@ async def _run_publico_busqueda(db: Session) -> dict:
     S28.5: the run keeps working until the hour's budget or the work is exhausted. The listing of the
     active search goes first (S28.1); in the same browser session, once no search has runnable
     listing work (listed, or paused by its brake), the confirmation queue (S28.2) runs inside the
-    remaining budget, re-checking first that tracking is healthy (estacion-resiliencia S2).
+    remaining budget, re-checking first that tracking is healthy (estacion-resiliencia S2). S30.3: the
+    automatic PDF queue goes last, in the same session, once nothing is left to confirm or request.
     """
     from app.scrapper.pjud.civil import CivilScraper
     from app.scrapper.pjud.publico_fecha import PublicoFechaDriver
@@ -654,6 +655,11 @@ async def _run_publico_busqueda(db: Session) -> dict:
                 logger.info("Publico fecha: confirmación omitida, el seguimiento está fallando")
                 return stats
             stats["confirmacion"] = await svc.confirmar_pendientes(db, driver)
+        if svc.siguiente_busqueda(db) is None and svc.pdf_automatico_con_presupuesto(db, svc._chile_today()):
+            if svc.seguimiento_fallando(db):
+                logger.info("Publico fecha: PDF automáticos omitidos, el seguimiento está fallando")
+                return stats
+            stats["pdf_automatico"] = await svc.descargar_pdfs_automaticos(db, driver)
         return stats
     finally:
         try:
@@ -667,8 +673,8 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
 
     Master switch ``PUBLICO_FECHA_ENABLED``; also needs ``PJUD_SCRAPING_ENABLED``, an allowed
     egress and to be outside the 03:30-04:30 restart window. Runs only when there is something
-    to do (stale catalogue, a search with listing work, or confirmation work with budget left)
-    and never while tracking is failing. SAFE-FAIL.
+    to do (stale catalogue, a search with listing work, or confirmation / automatic PDF work with
+    budget left) and never while tracking is failing nor during the PJUD block pause. SAFE-FAIL.
     """
     global _publico_busy
     if not settings.PUBLICO_FECHA_ENABLED or not settings.PJUD_SCRAPING_ENABLED:
@@ -686,7 +692,9 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
         from app.services import pjud_busqueda_fecha as svc
 
         listado = svc.siguiente_busqueda(db) is not None
-        confirmacion = not listado and svc.confirmacion_con_presupuesto(db, now.date())
+        confirmacion = not listado and (
+            svc.confirmacion_con_presupuesto(db, now.date()) or svc.pdf_automatico_con_presupuesto(db, now.date())
+        )
         if not listado and not confirmacion and not _catalogo_due(db):
             return
         if svc.seguimiento_fallando(db):

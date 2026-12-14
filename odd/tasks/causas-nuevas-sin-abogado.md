@@ -153,7 +153,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 ## Tasks
 
-- [ ] **T30** — S30.1–S30.5 backend: automatic PDF queue after confirmation (lowest priority), backfill of existing confirmed rows, retry backoff, tests.
+- [x] **T30** — S30.1–S30.5 backend: automatic PDF queue after confirmation (lowest priority), backfill of existing confirmed rows, retry backoff, tests.
 
 - [x] **T29a** — S29.1–S29.4 backend: migration 103, confirmation without the PDF, request endpoint, queue order, pdf_estado, tests.
 - [ ] **T29b** — S29.5 front: Traer PDF / PDF en camino / Ver PDF, card count, tests.
@@ -375,3 +375,12 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 - **L26 (09/12, Marcelo):** Search #5 (all of January 2026, 230 tribunals) cannot fit the agreed 14–16 h, because it needs about 20k modals. Marcelo: "la idea es poder refactorizar y mejorar esto de la busqueda". Chose to list first (the whole month in about 3 h) and to confirm sin abogado in the background with priorities: "Si dale con esta mejora". Recorded late.
 - **L29 (11/12, Marcelo):** Search #5 had 772 confirmed and 4,047 por confirmar. Confirmation costs 2 actions per causa and pauses while tracking is cut. Marcelo chose "Confirmar sin PDF + botón Traer PDF". Recorded late.
 - L32 (14/12, Carlos via Marcelo): "si descargo el excel no aparece la url.. y la mitad sin rut demandado ... vamos a tener que hacer un cambio, no sirve así para nada, descargar el PDF y pasarlo por el extractor". Measured Feb-2026: 1,997 confirmada_sin_abogado (100% RUT, 0 PDF, 0 text) and 2,206 por_confirmar (0 RUT; the RUT appears at confirmation). Marcelo chose A: confirm fast first, then an automatic PDF + extractor queue.
+- **L33 (14/12, T30 built; backend only, not deployed):**
+  - **Migration 104:** `pjud_demandas_publicas.pdf_intentos` (int, NOT NULL, default 0) and `pdf_reintento_at` (timestamp, nullable, naive UTC). Existing rows get 0 / NULL, so every confirmed causa without a PDF enters the queue at once (backfill).
+  - **Own entry point, same steps:** `descargar_pdfs_automaticos` reuses the S29 steps: tribunal search reused while fresh, modal (`_abrir_modal`), RUTs when missing and the token (`_completar_confirmada`), PDF read (`_leer_pdf`), then store + extractor (`_guardar_pdf`). `confirmar_pendientes`, `hay_por_confirmar` and the S29 retry rule are unchanged.
+  - **Station:** in the same browser session the queue runs after `confirmar_pendientes`, behind the same listing, budget, tracking-health and PJUD-pause gates. The 5-min hook now also starts a run when only automatic work exists (`pdf_automatico_con_presupuesto`).
+  - **Gate:** the queue does nothing while a `por_confirmar` candidate or a manual request is still queued (searchable tribunal, not marked). A confirmed row lacking RUTs does not hold it back.
+  - **Queue:** `confirmada_sin_abogado`, `pdf_storage_key` NULL, not requested, not marked, with a fecha de ingreso, a catalogue tribunal and no pending backoff. Order: S28.3 priority matches, then newest fecha, then tribunal, then id.
+  - **Backoff (S30.4):** a failed search, modal, unreadable PDF, failed upload, or a causa missing from PJUD's answer backs off for 1 h, doubled per consecutive failure (7 days max), with no give-up. Unlike S29.3, a missing causa is not marked `""`, so one odd answer cannot drop a whole tribunal. 3 consecutive PJUD or storage failures stop the run. A stored PDF resets both columns.
+  - **pdf_estado unchanged:** an automatic row reads null until stored. "Traer PDF" still moves it to the manual queue.
+  - **Changed test:** the S29.1 scheduler test "triggers a run only when requested" now states S30.1: a confirmed row without a PDF triggers a run until stored or marked, except during its backoff.

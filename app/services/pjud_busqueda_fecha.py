@@ -9,6 +9,9 @@ S28, two phases: the listing (``procesar_busqueda``) saves every C row of PJUD's
 (``confirmar_pendientes``) then opens each candidate's modal. S29: the confirmation never reads the
 PDF; a PDF requested from the page (``pdf_solicitado_at``) is read right after a fresh modal (its PJUD
 token expires in 1 h, S27) and stored privately through the storage service, before any confirmation.
+S30: once nothing is left to confirm or request, the automatic PDF queue (``descargar_pdfs_automaticos``)
+reads the PDF of every confirmed causa without one through the same modal + PDF + storage + extractor
+steps, with a backoff for the ones that fail.
 The daily modal cap is a ledger kept in a ``BusquedaFechaRun`` row per Chile day (corte ``"0"``).
 """
 
@@ -831,14 +834,17 @@ def hay_por_confirmar(db: Session) -> bool:
     return bool(_cola(db))
 
 
-def confirmacion_con_presupuesto(db: Session, hoy: date, ahora: datetime | None = None) -> bool:
-    """True when the queue has work and both the daily and the hourly budgets have room."""
+def _hay_presupuesto(db: Session, hoy: date, ahora: datetime | None = None) -> bool:
+    """Both the daily modal cap and the hourly action budget have room."""
     tope = int(settings.PUBLICO_MAX_ACCIONES_HORA)
     if presupuesto_restante(db, hoy) <= 0:
         return False
-    if tope > 0 and acciones_usadas_hora(db, ahora or datetime.utcnow()) >= tope:
-        return False
-    return hay_por_confirmar(db)
+    return not (tope > 0 and acciones_usadas_hora(db, ahora or datetime.utcnow()) >= tope)
+
+
+def confirmacion_con_presupuesto(db: Session, hoy: date, ahora: datetime | None = None) -> bool:
+    """True when the queue has work and both the daily and the hourly budgets have room."""
+    return _hay_presupuesto(db, hoy, ahora) and hay_por_confirmar(db)
 
 
 # Former names of the S24.4/S27.4 backfill, now the one confirmation queue.
@@ -1003,15 +1009,20 @@ async def _confirmar_una(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], d
 
     ``pedido`` (S29.3): its PDF was requested, so it is read right after this modal.
     """
-    ritmo.reservar(db)  # raises _SinPresupuestoHora before anything is spent
-    cap[0] -= 1
-    _registrar_detalle(db, hoy)
-    await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
-    html = await driver.abrir_detalle(fila)
+    html = await _abrir_modal(db, driver, ritmo, hoy, cap, fila)
     if d.estado_confirmacion == POR_CONFIRMAR:
         await _confirmar_candidata(db, driver, ritmo, d, fila, html, resumen, estado, pedido=pedido)
     else:
         await _completar_confirmada(db, driver, ritmo, d, html, resumen, estado, pedido=pedido)
+
+
+async def _abrir_modal(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], fila) -> str:
+    """One modal open: one hourly action, one daily-cap detail, the detail pause, then the modal."""
+    ritmo.reservar(db)  # raises _SinPresupuestoHora before anything is spent
+    cap[0] -= 1
+    _registrar_detalle(db, hoy)
+    await ritmo.pausar(settings.PUBLICO_PAUSA_DETALLE_S)
+    return await driver.abrir_detalle(fila)
 
 
 def _descartar_datos_personales(d: DemandaPublica) -> None:
@@ -1121,3 +1132,161 @@ async def _pdf_pedido(db, driver, ritmo: _Ritmo, d: DemandaPublica, valor: str |
         resumen["pdfs"] += 1
     db.commit()
     _resultado(resumen, estado, subido)
+
+
+# --- S30 automatic PDF queue: lowest priority, after the confirmation and the requests ------------
+#: S30.4: wait before a failed automatic PDF is retried: 1 h, doubled per consecutive failure, 7 days max.
+PDF_AUTO_ESPERA = timedelta(hours=1)
+PDF_AUTO_ESPERA_MAX = timedelta(days=7)
+
+
+def _espera_pdf(intentos: int) -> timedelta:
+    """Backoff after ``intentos`` consecutive failures (1 → 1 h, 2 → 2 h, 3 → 4 h, …, capped)."""
+    n = max(1, int(intentos))
+    if n > 16:  # 2**15 h is already far past the cap; avoids a huge timedelta
+        return PDF_AUTO_ESPERA_MAX
+    return min(PDF_AUTO_ESPERA * 2 ** (n - 1), PDF_AUTO_ESPERA_MAX)
+
+
+def _confirmacion_pendiente(db: Session) -> bool:
+    """S30.3: a ``por_confirmar`` candidate or a manual PDF request (S29) is still queued."""
+    return any(d.estado_confirmacion == POR_CONFIRMAR or _pedido(d) for d, _ in _cola(db))
+
+
+def _automaticas(db: Session, ahora: datetime) -> list[tuple[DemandaPublica, str]]:
+    """S30.1: confirmed causas without a stored PDF, not requested, not marked, outside their backoff,
+    with a day and a searchable tribunal. Unordered."""
+    valores = _valor_tribunal(db)
+    filas = (
+        db.query(DemandaPublica)
+        .filter(
+            DemandaPublica.estado_confirmacion == CONFIRMADA,
+            DemandaPublica.pdf_storage_key.is_(None),
+            DemandaPublica.pdf_solicitado_at.is_(None),
+            DemandaPublica.fecha_ingreso.isnot(None),
+            or_(DemandaPublica.pdf_reintento_at.is_(None), DemandaPublica.pdf_reintento_at <= ahora),
+        )
+        .all()
+    )
+    out = []
+    for d in filas:
+        clave = d.tribunal.strip().lower()
+        if not _marcada(d) and clave in valores:
+            out.append((d, valores[clave]))
+    return out
+
+
+def _automaticas_en_orden(db: Session, ahora: datetime) -> list[tuple[DemandaPublica, str]]:
+    """S30.3: priority tribunals/demandantes first (S28.3), then the newest fecha de ingreso."""
+    cola = _automaticas(db, ahora)
+    prio = _prioritarias(db) if cola else set()
+    cola.sort(key=lambda x: (x[0].id not in prio, -x[0].fecha_ingreso.toordinal(), x[1], x[0].id))
+    return cola
+
+
+def hay_pdf_automatico(db: Session, ahora: datetime | None = None) -> bool:
+    """S30.3: the automatic queue has work and nothing is left to confirm or request."""
+    return bool(_automaticas(db, ahora or datetime.utcnow())) and not _confirmacion_pendiente(db)
+
+
+def pdf_automatico_con_presupuesto(db: Session, hoy: date, ahora: datetime | None = None) -> bool:
+    """True when the automatic queue may run and both the daily and the hourly budgets have room."""
+    return _hay_presupuesto(db, hoy, ahora) and hay_pdf_automatico(db, ahora)
+
+
+def _aplazar_pdf(db: Session, d: DemandaPublica, ritmo: _Ritmo, resumen: dict) -> None:
+    """S30.4: back the causa off (``_espera_pdf``); the queue goes on with the next one."""
+    d.pdf_intentos = int(d.pdf_intentos or 0) + 1
+    d.pdf_reintento_at = ritmo.reloj() + _espera_pdf(d.pdf_intentos)
+    db.commit()
+    resumen["fallos"] += 1
+
+
+def _fallo_pdf_auto(db: Session, d: DemandaPublica, ritmo: _Ritmo, resumen: dict, estado: dict,
+                    exc: BaseException, que: str) -> None:
+    db.rollback()
+    logger.warning("Publico fecha PDF automático: %s failed (demanda %s, %s)", que, d.id, _error_text(exc))
+    estado["seguidos"] += 1
+    _aplazar_pdf(db, d, ritmo, resumen)
+
+
+async def _pdf_automatico(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], d: DemandaPublica, fila,
+                          resumen: dict, estado: dict) -> None:
+    """S30.2: a fresh modal (RUTs when missing, token: S24.4 code), then the PDF read with that token,
+    stored and parsed (S27 code). An unreadable PDF or a failed upload backs the causa off."""
+    html = await _abrir_modal(db, driver, ritmo, hoy, cap, fila)
+    await _completar_confirmada(db, driver, ritmo, d, html, resumen, estado)
+    valor = pf.extraer_valor_demanda(html)
+    data = await _leer_pdf(db, driver, ritmo, valor) if valor else None
+    if data is None:  # PJUD answered the modal: an unreadable PDF is not a run failure
+        _aplazar_pdf(db, d, ritmo, resumen)
+        return
+    if _guardar_pdf(d, data):
+        d.pdf_intentos, d.pdf_reintento_at = 0, None
+        db.commit()
+        resumen["pdfs"] += 1
+        return
+    db.commit()  # the text is parsed even when the upload failed
+    estado["seguidos"] += 1  # the storage failed, not PJUD: the run brakes after 3
+    _aplazar_pdf(db, d, ritmo, resumen)
+
+
+async def descargar_pdfs_automaticos(
+    db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None, sleep=None, rng=None, reloj=None
+) -> dict:
+    """S30 automatic PDF queue, the lowest-priority PJUD work of the station.
+
+    Does nothing (``espera``) while a ``por_confirmar`` candidate or a manual request is queued: those
+    belong to ``confirmar_pendientes`` (S30.3). Otherwise, in ``_automaticas_en_orden`` order, each
+    causa's tribunal is searched (the answer reused while fresh, S28), its modal opened and its PDF
+    read with the fresh token, stored and parsed: the same steps as a requested PDF (S29.3). Inside the
+    hourly budget and the daily modal cap; a PJUD block propagates. A causa that fails (search, modal,
+    unreadable PDF, upload, or PJUD no longer returning it) backs off and the next one proceeds
+    (S30.4); 3 consecutive PJUD or storage failures stop the run.
+    """
+    hoy = hoy or _chile_today()
+    ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
+    resumen = {"pdfs": 0, "fallos": 0, "completadas": 0}
+    if _confirmacion_pendiente(db):
+        resumen["espera"] = True
+        return resumen
+    estado = {"seguidos": 0}
+    cap = [presupuesto_restante(db, hoy)]
+    cola = _automaticas_en_orden(db, ritmo.reloj())
+    cache: dict = {}
+    for d, valor in cola:
+        if cap[0] <= 0:
+            resumen["tope"] = True
+            return resumen
+        try:
+            filas = await _filas_para(db, driver, ritmo, cache, valor, d, cola)
+        except _SinPresupuestoHora:
+            resumen["tope_hora"] = True
+            return resumen
+        except PJUDBlockedError:
+            db.rollback()
+            raise
+        except Exception as exc:
+            _fallo_pdf_auto(db, d, ritmo, resumen, estado, exc, "search")
+            if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
+                return resumen
+            continue
+        clave = (d.rol, d.tribunal.strip().lower())
+        fila = next((f for f in filas if (f.rol, f.tribunal.strip().lower()) == clave), None)
+        if fila is None:  # not marked "" (a bulk queue must not lose a causa to one odd answer)
+            _aplazar_pdf(db, d, ritmo, resumen)
+            continue
+        try:
+            await _pdf_automatico(db, driver, ritmo, hoy, cap, d, fila, resumen, estado)
+        except _SinPresupuestoHora:
+            db.rollback()
+            resumen["tope_hora"] = True
+            return resumen
+        except PJUDBlockedError:
+            db.rollback()
+            raise
+        except Exception as exc:
+            _fallo_pdf_auto(db, d, ritmo, resumen, estado, exc, "row")
+        if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
+            return resumen
+    return resumen
