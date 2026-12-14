@@ -114,6 +114,18 @@ def activity_audit_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def pjud_block_marker_reset(monkeypatch):
+    """No test inherits another test's "F5 rejection seen" marker.
+
+    A leaked marker makes the next sync unit register a global PJUD pause, so
+    later lawyers in the same cycle are skipped (flaky tope_abogado tests).
+    """
+    from app.services import pjud_bloqueo
+
+    monkeypatch.setattr(pjud_bloqueo, "_pendiente", False)
+
+
+@pytest.fixture(autouse=True)
 def clear_case_scope_cache():
     """Drop cached case scopes so no test sees another test's visibility."""
     from app.services.lawyer_roster import clear_case_scope_cache as _clear
