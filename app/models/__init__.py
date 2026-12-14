@@ -61,6 +61,7 @@ from app.models.public_link_token import PublicLinkToken
 from app.models.busqueda_publica import BusquedaPublica, BusquedaPublicaDemanda
 from app.models.tribunal_publico import TribunalPublico
 from app.models.revision_publica import CausaRevisada, TribunalDiaRevisado
+from app.models.reconciliacion_respaldo import ReconciliacionConteo, ReconciliacionRespaldo
 
 __all__ = [
     "Lawyer",
@@ -122,4 +123,6 @@ __all__ = [
     "BusquedaPublicaDemanda",
     "TribunalPublico",
     "PublicLinkToken",
+    "ReconciliacionRespaldo",
+    "ReconciliacionConteo",
 ]
