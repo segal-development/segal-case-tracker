@@ -53,6 +53,11 @@ FOREIGN_MOV = _mov(9, 28, "Resolución de la causa ajena")  # newest: drives las
 
 @pytest.fixture
 def seeded(db, monkeypatch):
+    return seed_case(db, monkeypatch)
+
+
+def seed_case(db, monkeypatch):
+    """A lawyer and case C-10221-2026 of the 15º Juzgado Civil (document downloads off)."""
     from app.config import settings
 
     monkeypatch.setattr(settings, "DOC_DOWNLOAD_ENABLED", False)
@@ -440,6 +445,9 @@ async def test_s5_5_dependents_of_a_removed_movement_leave_no_orphans(db, seeded
         ("documents", ids["doc"], "depende_de_movimiento"),
         ("case_deadlines", ids["engine"], "depende_de_movimiento"),
         ("alerts", ids["escalado"], "depende_de_plazo"),
+        # S6.4: the human plazos keep living; their previous links are backed up.
+        ("case_deadlines", ids["manual"], "vinculo_movimiento"),
+        ("case_deadlines", ids["verdict"], "vinculo_movimiento"),
     }
     assert _conteo(db, case).dependientes == 4
     # The normal recompute runs after the removal, on the cleaned case.

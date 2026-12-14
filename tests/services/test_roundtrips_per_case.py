@@ -356,8 +356,14 @@ async def test_roundtrips_five_new_movements(db, seeded, capsys):
 # Both budgets went up by 1 when the matriz started coming from Sysgal: the
 # MatrizMappingCache load adds ONE ``SELECT sysgal_causas`` preloading every
 # linked case's etapa/tramite/matriz (a single query, not per case).
-NO_NEW_BUDGET = 61
-FIVE_NEW_BUDGET = 78
+#
+# no_new went 61 -> 65 and five_new 78 -> 81 with S6.3 of the reconciliation by
+# tribunal: a clean verified fetch clears the case's stale counter. The added
+# trips are the SAVEPOINT and RELEASE that keep a failure from poisoning the
+# sync, the ``SELECT courts`` of the tribunal check, and the conditional
+# ``UPDATE reconciliacion_conteos``.
+NO_NEW_BUDGET = 65
+FIVE_NEW_BUDGET = 81
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,7 @@ from app.core.security import create_access_token
 from app.models.case import Case
 from app.models.court import Court
 from app.models.lawyer import Lawyer
+from app.models.reconciliacion_respaldo import ReconciliacionConteo
 from app.models.sysgal_incorporacion import SysgalIncorporacion
 from app.services import app_settings
 
@@ -47,9 +48,31 @@ def test_get_defaults_to_dry_run_with_empty_counters(client, admin):
     assert r.json() == {
         "modo": "dry_run",
         "total": {"dry_run": EMPTY, "on": EMPTY, "frenados": 0, "movimientos_retenidos": 0,
-                  "movimientos_sin_verificar": 0},
+                  "movimientos_sin_verificar": 0, "movimientos_deriva": 0},
         "casos_frenados": [],
+        "muestra": [],
     }
+
+
+def test_get_exposes_deriva_and_a_sample_of_the_recorded_rows(client, admin, db):
+    filas = {
+        "movimientos": [{"id": 31, "folio": "9", "fecha": "2026-01-28"}],
+        "litigantes": [{"id": 12, "participante": "DDO."}],
+        "truncado": False,
+    }
+    db.add_all([
+        ReconciliacionConteo(case_id=5, modo="dry_run", litigantes=1, movimientos=1,
+                             movimientos_deriva=2, filas=filas, updated_at=datetime(2026, 12, 14, 10)),
+        ReconciliacionConteo(case_id=6, modo="dry_run", movimientos_deriva=1,
+                             updated_at=datetime(2026, 12, 14, 11)),  # drift only: nothing to remove
+    ])
+    db.commit()
+
+    body = client.get(URL, headers=admin).json()
+
+    assert body["total"]["movimientos_deriva"] == 3
+    assert body["total"]["dry_run"] == {"casos": 1, "litigantes": 1, "movimientos": 1, "dependientes": 0}
+    assert body["muestra"] == [{"case_id": 5, "modo": "dry_run", "frenado": False, **filas}]
 
 
 def test_put_on_then_back_to_dry_run(client, admin, db):
