@@ -144,7 +144,16 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **S29.4** Each item carries `pdf_estado`: "disponible" (stored), "pedido" (requested, not yet stored), "no_disponible" (marked unreadable) or null (not requested). The export's URL PDF and Monto stay filled only when available.
   - **S29.5** Screen: a confirmed causa without a PDF shows a "Traer PDF" button. After a click it reads "PDF en camino", and "Ver PDF" once it is available. A small line on the card: "PDF pedidos en camino: N".
 
+- S30 — Automatic PDF after confirmation (Carlos 14/12: "si descargo el excel no aparece la url", "la mitad sin rut demandado", "descargar el PDF y pasarlo por el extractor"; Marcelo chose option A).
+  - S30.1 Every causa in state `confirmada_sin_abogado` without a stored PDF (`pdf_storage_key` NULL) enters an automatic background PDF queue. It covers existing rows (backfill) and new ones.
+  - S30.2 The queue downloads the PDF, stores it (S27 path) and runs the existing extractor (texto_demanda, monto, petitorio, partes_rut when missing).
+  - S30.3 Priority, highest first: tracking > confirmation of `por_confirmar` > manual "Traer PDF" requests (S29) > this automatic queue. The queue never runs while confirmations are pending. Inside the queue, priority tribunals and demandantes (S28) go first, then the newest `fecha_ingreso`. It stays inside the hourly ledger and the PJUD block pause.
+  - S30.4 A causa whose PDF fails is retried later with a backoff. It never blocks the queue.
+  - S30.5 The Excel fills the PDF link column as soon as the PDF is stored (existing rule). It stays empty for rows without one.
+
 ## Tasks
+
+- [ ] **T30** — S30.1–S30.5 backend: automatic PDF queue after confirmation (lowest priority), backfill of existing confirmed rows, retry backoff, tests.
 
 - [x] **T29a** — S29.1–S29.4 backend: migration 103, confirmation without the PDF, request endpoint, queue order, pdf_estado, tests.
 - [ ] **T29b** — S29.5 front: Traer PDF / PDF en camino / Ver PDF, card count, tests.
@@ -365,3 +374,4 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 - **L25 (07/12, Marcelo):** About 205 of 721 rows had no RUT, and the URL PDF did not open. Marcelo: "Me gustaria guardar el PDF en nuestra nube.. pero va a ocupar espacio innecesario". Chose private storage with 90-day automatic deletion, and "Excel completo, unas 18 a 20 horas" over speed. Recorded late.
 - **L26 (09/12, Marcelo):** Search #5 (all of January 2026, 230 tribunals) cannot fit the agreed 14–16 h, because it needs about 20k modals. Marcelo: "la idea es poder refactorizar y mejorar esto de la busqueda". Chose to list first (the whole month in about 3 h) and to confirm sin abogado in the background with priorities: "Si dale con esta mejora". Recorded late.
 - **L29 (11/12, Marcelo):** Search #5 had 772 confirmed and 4,047 por confirmar. Confirmation costs 2 actions per causa and pauses while tracking is cut. Marcelo chose "Confirmar sin PDF + botón Traer PDF". Recorded late.
+- L32 (14/12, Carlos via Marcelo): "si descargo el excel no aparece la url.. y la mitad sin rut demandado ... vamos a tener que hacer un cambio, no sirve así para nada, descargar el PDF y pasarlo por el extractor". Measured Feb-2026: 1,997 confirmada_sin_abogado (100% RUT, 0 PDF, 0 text) and 2,206 por_confirmar (0 RUT; the RUT appears at confirmation). Marcelo chose A: confirm fast first, then an automatic PDF + extractor queue.
