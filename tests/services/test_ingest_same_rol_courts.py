@@ -147,3 +147,48 @@ def test_failed_rol_in_a_single_court_is_still_stamped(db, two_courts):
     assert result["failed_stamped"] == 1
     db.refresh(two_courts["old15"])
     assert isinstance(two_courts["old15"].last_detail_checked_at, datetime)
+
+
+@pytest.fixture
+def only_in_15(db):
+    """The firm has the ROL in ONE court (15º) only."""
+    firm = db.query(Lawyer).filter(Lawyer.rut == FIRM_RUT).first()
+    if firm is None:
+        firm = Lawyer(rut=FIRM_RUT, name="Firm Lawyer", is_active=True)
+        db.add(firm)
+    db.add(Lawyer(rut=SYNCING_RUT, name="Syncing Lawyer", is_active=True))
+    c15 = Court(code="C15", name=T15, region="RM", type="civil")
+    db.add(c15)
+    db.flush()
+    case = Case(lawyer_id=firm.id, court_id=c15.id, rol=ROL, competencia="civil", status="active")
+    db.add(case)
+    db.commit()
+    return case
+
+
+def test_single_court_case_of_another_tribunal_than_the_payload_is_refused(db, only_in_15, caplog):
+    # Verifier probe: a 17º detail used to land in the only (15º) case.
+    html = _detail_html(f"<tr><td><strong>Tribunal:</strong> {T17}</td></tr>")
+
+    with caplog.at_level("WARNING", logger="app.services.ingest_service"):
+        result = IngestService(db).ingest_movements(
+            lawyer_rut=SYNCING_RUT, competencia="civil", cases=[{"rol": ROL, "html": html}],
+        )
+
+    assert result["cases_processed"] == 0
+    assert result["movements_new"] == 0 and result["litigantes_new"] == 0
+    assert len(result["errors"]) == 1 and ROL in result["errors"][0]
+    assert db.query(Movement).count() == 0
+    assert db.query(CaseLitigante).count() == 0
+    db.refresh(only_in_15)
+    assert only_in_15.last_detail_checked_at is None
+    assert any(ROL in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+
+
+def test_single_court_case_without_court_in_payload_is_still_picked(db, only_in_15):
+    result = IngestService(db).ingest_movements(
+        lawyer_rut=SYNCING_RUT, competencia="civil", cases=[{"rol": ROL, "html": _detail_html("")}],
+    )
+
+    assert result["cases_processed"] == 1 and result["errors"] == []
+    assert {m.case_id for m in db.query(Movement).all()} == {only_in_15.id}

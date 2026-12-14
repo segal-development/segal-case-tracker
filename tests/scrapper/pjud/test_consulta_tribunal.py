@@ -149,3 +149,23 @@ async def test_detail_of_the_expected_tribunal_is_returned(monkeypatch):
     sc, _, _ = _scraper(monkeypatch, THREE_ROWS, detail=detail)
 
     assert await sc.consulta_by_rol(MagicMock(), ROL, corte="90", court_name=T15) is detail
+
+
+async def test_html_entities_in_row_and_detail_tribunal_are_decoded(monkeypatch):
+    # PJUD may send "15&ordm;": the row must still match and the detail must still pass.
+    html = _search_html(
+        _row("JWT17", "17&ordm; Juzgado Civil de Santiago", "X/Y"),
+        _row("JWT15", "15&ordm; Juzgado Civil de Santiago", "CAR S.A./LARA"),
+    )
+    sc, page, _ = _scraper(monkeypatch, html)
+    modal = (
+        f"<table><tr><td><strong>ROL:</strong> {ROL}</td></tr>"
+        "<tr><td><strong>Tribunal:</strong> 15&ordm; Juzgado Civil de Santiago</td></tr></table>"
+    )
+    page.evaluate = AsyncMock(side_effect=["", html, "", modal, ["c1"]])
+    monkeypatch.setattr(sc, "_parse_case_detail_html", CivilScraper(headless=True)._parse_case_detail_html)
+
+    result = await sc.consulta_by_rol(MagicMock(), ROL, corte="90", court_name=T15)
+
+    assert _opened(page) == ["detalleCausaCivil('JWT15')"]
+    assert result is not None and result.case.tribunal == T15

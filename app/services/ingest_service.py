@@ -275,9 +275,10 @@ class IngestService:
         """``(case, None)`` for the firm's ``rol``, or ``(None, reason)``. Never arbitrary.
 
         A ROL repeats across courts (C-10221-2026 exists in 10 Santiago courts).
-        When every candidate is in one court its lowest id is returned (cuadernos
-        of one causa). Across several courts only ``court_name`` (the payload's
-        court, normalized) decides; when it cannot, the item is refused and logged.
+        When the payload carries ``court_name`` only a candidate of that court
+        (normalized) is returned, even if every candidate sits in one other court.
+        Without it, one court's candidates give its lowest id (cuadernos of one
+        causa) and several courts are refused. A refusal is logged.
         """
         from app.services.estado_diario_probe import normalize_court_name
 
@@ -291,15 +292,16 @@ class IngestService:
         candidates = query.order_by(Case.id).all()
         if not candidates:
             return None, f"Unknown case rol for lawyer: {rol!r}"
-        if len({case.court_id for case, _ in candidates}) == 1:
-            return candidates[0][0], None
         want = normalize_court_name(court_name)
-        for case, name in candidates:
-            if want and normalize_court_name(name) == want:
-                return case, None
+        if want:
+            for case, name in candidates:
+                if normalize_court_name(name) == want:
+                    return case, None
+        elif len({case.court_id for case, _ in candidates}) == 1:
+            return candidates[0][0], None
         reason = (
-            f"Case rol {rol!r} exists in {len(candidates)} courts and the payload court "
-            f"{court_name!r} matches none; refused, nothing written"
+            f"Case rol {rol!r} ({len(candidates)} case(s)) has no case in the payload court "
+            f"{court_name!r}; refused, nothing written"
         )
         logger.warning("ingest: %s", reason)
         return None, reason

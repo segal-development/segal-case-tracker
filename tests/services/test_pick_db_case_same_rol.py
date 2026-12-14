@@ -53,3 +53,43 @@ def test_matching_court_is_still_picked_over_the_lowest_id(db):
     picked = _pick_db_case_for_api_case(db, lawyer.id, ROL, _api("15 JUZGADO CIVIL DE SANTIAGO"))
 
     assert picked is not None and picked.id == in15.id
+
+
+def _seed_one(db, court_name, procedures=("Principal",)):
+    lawyer = Lawyer(rut="11111111-1", name="Test Lawyer", is_active=True)
+    court = Court(code="CX", name=court_name, region="RM", type="civil")
+    db.add_all([lawyer, court])
+    db.flush()
+    cases = [Case(lawyer_id=lawyer.id, court_id=court.id, rol=ROL, competencia="civil",
+                  status="active", procedure=p) for p in procedures]
+    db.add_all(cases)
+    db.commit()
+    return lawyer, cases
+
+
+def test_single_candidate_of_another_tribunal_is_skipped_and_logged(db, caplog):
+    lawyer, _ = _seed_one(db, T15)
+
+    with caplog.at_level("WARNING", logger="app.services.sync_service"):
+        picked = _pick_db_case_for_api_case(db, lawyer.id, ROL, _api(T17))
+
+    assert picked is None
+    assert any(ROL in r.getMessage() and "skip" in r.getMessage() for r in caplog.records)
+
+
+def test_single_candidate_without_api_tribunal_is_still_picked(db):
+    lawyer, (only,) = _seed_one(db, T15)
+
+    picked = _pick_db_case_for_api_case(db, lawyer.id, ROL, _api(""))
+
+    assert picked is not None and picked.id == only.id
+
+
+def test_two_cuadernos_of_one_court_without_api_tribunal_pick_by_cuaderno(db):
+    # origin/main behaviour: same court, empty tribunal -> the cuaderno decides.
+    lawyer, (_, apremio) = _seed_one(db, T15, procedures=("Principal", "Apremio"))
+    api = SimpleNamespace(rol=ROL, tribunal="", cuaderno="Apremio")
+
+    picked = _pick_db_case_for_api_case(db, lawyer.id, ROL, api)
+
+    assert picked is not None and picked.id == apremio.id

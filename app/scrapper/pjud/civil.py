@@ -8,6 +8,7 @@ Uses SelectorRegistry for configurable, hot-reloadable selectors.
 import asyncio
 import logging
 import re
+from html import unescape as html_unescape
 from typing import List, Optional, Tuple
 
 from playwright.async_api import Page
@@ -326,7 +327,7 @@ class CivilScraper(PJUDBaseScraper):
         # Tribunal
         trib_match = re.search(r'<strong>Tribunal:</strong>\s*([^<]+)', html, re.IGNORECASE)
         if trib_match:
-            tribunal = trib_match.group(1).strip()
+            tribunal = html_unescape(trib_match.group(1)).strip()
         
         # Parse cuadernos from select
         cuadernos = []
@@ -1439,7 +1440,7 @@ async () => {
                 rol=clean(cells[1]),
                 fecha_ingreso=clean(cells[2]),
                 caratulado=clean(cells[3]),
-                tribunal=clean(cells[4]) if len(cells) > 4 else "",
+                tribunal=html_unescape(clean(cells[4])).strip() if len(cells) > 4 else "",
                 case_token=token,
             ))
         

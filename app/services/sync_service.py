@@ -2132,9 +2132,10 @@ def _pick_db_case_for_api_case(
     One lawyer can see the same ROL in several courts or cuadernos (separate
     rows since uq_cases_identity), so ROL alone can pick the wrong one. Still
     ONE query: the candidates come with their court name. Ranking: court match
-    first, then cuaderno match, then lowest id. A single candidate is returned
-    as-is; with several candidates and none in the api case's tribunal (or no
-    usable tribunal) it returns None and logs: never another court's case.
+    first, then cuaderno match, then lowest id. Never another court's case: when
+    the api case carries a tribunal and no candidate is in it (even a single
+    one), or it carries none and the candidates span several courts, it returns
+    None and logs. Without a tribunal, cuadernos of ONE court rank as before.
     """
     from app.services.estado_diario_probe import normalize_court_name
 
@@ -2159,10 +2160,12 @@ def _pick_db_case_for_api_case(
         proc_hit = bool(want_proc) and (case.procedure or "").strip().upper() == want_proc
         return (0 if court_hit else 1, 0 if proc_hit else 1)
 
-    if len(candidates) > 1 and not any(rank(c)[0] == 0 for c in candidates):
+    court_hit = any(rank(c)[0] == 0 for c in candidates)
+    several_courts = len({c.court_id for c, _ in candidates}) > 1
+    if not court_hit and (want_court or several_courts):
         logger.warning(
-            "_pick_db_case_for_api_case: rol=%s lawyer=%s has %d cases and none is "
-            "in tribunal %r; skipping (never the lowest id of another court)",
+            "_pick_db_case_for_api_case: rol=%s lawyer=%s has %d case(s) and none is "
+            "in tribunal %r; skipping (never another court's case)",
             normalized_rol, lawyer_id, len(candidates), tribunal,
         )
         return None
