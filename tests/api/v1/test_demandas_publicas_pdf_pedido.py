@@ -131,8 +131,10 @@ def test_list_and_detail_items_carry_pdf_estado(client, db):
         assert client.get(f"{BASE}{TOKEN}/{d.id}").json()["pdf_estado"] == estado
 
 
-def test_export_url_pdf_and_monto_only_when_available(client, db):
-    """S31.1 drops ``pdf_estado`` from the export (list and detail keep it, above); S31.4 MONTO is text, 0 if unknown."""
+def test_export_rows_whatever_the_pdf_estado(client, db):
+    """Was ``test_export_url_pdf_and_monto_only_when_available`` (S31.4): S33.2 exports no URL PDF nor MONTO,
+    so every C causa gives one ROL/FECHA/CARATULADO/TRIBUNAL row whatever its ``pdf_estado`` (list and
+    detail keep ``pdf_estado``, above)."""
     filas = _cuatro(db)
     b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["1"], estado="lista",
                         creada_at=datetime(2026, 11, 30))
@@ -141,14 +143,11 @@ def test_export_url_pdf_and_monto_only_when_available(client, db):
     for d in filas.values():
         db.add(BusquedaPublicaDemanda(busqueda_id=b.id, demanda_id=d.id))
     db.commit()
-    items = client.get(f"{BASE}{TOKEN}/export?busqueda_id={b.id}").json()["items"]
-    assert len(items) == 4
-    con_url = [i for i in items if i["URL PDF"]]
-    d1 = filas["disponible"]
-    assert len(con_url) == 1  # only the stored one; pedido, no_disponible and null have no link
-    assert con_url[0]["URL PDF"].endswith(f"/api/v1/publico/demandas/{TOKEN}/pdf/{d1.id}")
-    assert con_url[0]["MONTO"] == "1500000"
-    assert [(i["URL PDF"], i["MONTO"]) for i in items if not i["URL PDF"]] == [("", "0")] * 3
+    r = client.get(f"{BASE}{TOKEN}/export?busqueda_id={b.id}")
+    items = r.json()["items"]
+    assert sorted(i["ROL"] for i in items) == ["C-1-2026", "C-2-2026", "C-3-2026", "C-4-2026"]
+    assert all(list(i) == ["ROL", "FECHA", "CARATULADO", "TRIBUNAL"] for i in items)
+    assert "/pdf/" not in r.text and "1500000" not in r.text
 
 
 def test_requests_beyond_the_cap_are_429_and_change_nothing(client, db, monkeypatch):

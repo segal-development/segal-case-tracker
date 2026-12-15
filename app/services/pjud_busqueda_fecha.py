@@ -17,6 +17,10 @@ link, else the oldest search that still has work. Each of its causas is complete
 confirmation, then the PDF + extractor with that same modal's token) before the next search starts.
 Manual PDF requests of any search still go first; a failed confirmation backs off like a failed PDF.
 The S28/S30 queues above keep serving what no search owns (causas linked to no search).
+S33 (supersedes S32.2's two phases): only ROLs that start with "C-" (``pf.es_rol_c`` / ``rol_c_sql``) are
+stored, worked or counted. Each C causa of the active search is opened ONCE: the modal gives the abogado
+result, and its "Texto Demanda" PDF is read right away with that modal's token, with or without a lawyer
+(a ``con_abogado`` causa keeps its PDF but no RUTs nor text). A causa without Texto Demanda is marked.
 The daily modal cap is a ledger kept in a ``BusquedaFechaRun`` row per Chile day (corte ``"0"``).
 """
 
@@ -62,6 +66,11 @@ PAUSA_FRENO = timedelta(minutes=30)
 RECHEQUEO_SIN_ABOGADO = timedelta(days=7)  # a causa without lawyer is reopened only after this
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")  # JWT-like detalle token
+
+
+def rol_c_sql():
+    """S33.1: SQL twin of ``pf.es_rol_c`` (case-sensitive in SQLite and PostgreSQL, unlike LIKE)."""
+    return func.substr(func.trim(DemandaPublica.rol), 1, 2) == "C-"
 
 
 def _error_text(exc: BaseException) -> str:
@@ -276,7 +285,11 @@ def _contar_encontradas(db: Session, busqueda_id: int) -> int:
     return (
         db.query(func.count(BusquedaPublicaDemanda.id))
         .join(DemandaPublica, DemandaPublica.id == BusquedaPublicaDemanda.demanda_id)
-        .filter(BusquedaPublicaDemanda.busqueda_id == busqueda_id, DemandaPublica.estado_confirmacion != CON_ABOGADO)
+        .filter(
+            BusquedaPublicaDemanda.busqueda_id == busqueda_id,
+            DemandaPublica.estado_confirmacion != CON_ABOGADO,
+            rol_c_sql(),
+        )
         .scalar()
         or 0
     )
@@ -342,6 +355,7 @@ def _servir_desde_cache(db: Session, b: BusquedaPublica, trib: str, nombre: str 
             func.lower(func.trim(DemandaPublica.tribunal)) == nombre.strip().lower(),
             DemandaPublica.fecha_ingreso.in_(revisados),
             DemandaPublica.estado_confirmacion != CON_ABOGADO,
+            rol_c_sql(),
             (CausaRevisada.id.is_(None)) | (CausaRevisada.tiene_abogado.is_(False)),
         )
         .all()
@@ -800,6 +814,7 @@ def _cola(db: Session, ahora: datetime | None = None) -> list[tuple[DemandaPubli
         (d, valores[d.tribunal.strip().lower()])
         for d in filas
         if _pendiente(d)
+        and pf.es_rol_c(d.rol)  # S33.1
         and d.tribunal.strip().lower() in valores
         and (_pedido(d) or not _en_espera(d.confirmacion_reintento_at, ahora))
     ]
@@ -1071,18 +1086,32 @@ def _descartar_datos_personales(d: DemandaPublica) -> None:
     d.pdf_solicitado_at = None  # S29.3: a request for it is cleared too
 
 
+def _descartar_sin_marcar(d: DemandaPublica) -> None:
+    """S33.3: a con_abogado causa of a search keeps no RUTs, text nor monto (L27), but it is not marked:
+    its PDF is still read (``pdf_storage_key`` stays NULL until stored)."""
+    d.partes_rut = None
+    d.texto_demanda = None
+    d.monto = None
+    d.pjud_doc_token = None
+
+
 async def _confirmar_candidata(db, driver, ritmo: _Ritmo, d: DemandaPublica, fila, html: str,
-                               resumen: dict, estado: dict, *, pedido: bool = False) -> None:
+                               resumen: dict, estado: dict, *, pedido: bool = False,
+                               conservar_pdf: bool = False) -> None:
     """S28.2: ``con_abogado`` (kept as reviewed, never listed) or ``confirmada_sin_abogado``.
 
-    S29.1: the PDF is never read here unless it was requested (S29.3, ``pedido``).
+    S29.1: the PDF is never read here unless it was requested (S29.3, ``pedido``). ``conservar_pdf``
+    (S33.3, the active search): a con_abogado causa is not marked, so its PDF is still read.
     """
     litigantes = pf.parse_litigantes(html)
     d.litigantes = _litigantes_json(litigantes)
     d.confirmacion_intentos, d.confirmacion_reintento_at = 0, None  # S32.4: confirmed either way
     if not pf.sin_abogado_demandado(litigantes):
         d.estado_confirmacion = CON_ABOGADO
-        _descartar_datos_personales(d)  # L27: a con_abogado causa keeps no RUTs, text nor PDF
+        if conservar_pdf:
+            _descartar_sin_marcar(d)
+        else:
+            _descartar_datos_personales(d)  # L27: a con_abogado causa keeps no RUTs, text nor PDF
         _upsert_revision(db, fila, tiene_abogado=True, demanda_id=d.id)
         _recontar_busquedas(db, d.id)
         db.commit()
@@ -1108,8 +1137,9 @@ async def _confirmar_candidata(db, driver, ritmo: _Ritmo, d: DemandaPublica, fil
 
 async def _completar_confirmada(db, driver, ritmo: _Ritmo, d: DemandaPublica, html: str,
                                 resumen: dict, estado: dict, *, pedido: bool = False) -> None:
-    """S24.4: RUTs from the modal (S29.1: modal only); a requested PDF at once with the fresh token."""
-    if d.partes_rut is None:
+    """S24.4: RUTs from the modal (S29.1: modal only); a requested PDF at once with the fresh token.
+    A con_abogado causa never gets RUTs (L27), only its PDF (S33.3)."""
+    if d.partes_rut is None and d.estado_confirmacion != CON_ABOGADO:
         d.partes_rut = _partes_rut_json(pf.parse_litigantes(html))
     nuevo = pf.extraer_valor_demanda(html)
     d.pjud_doc_token = nuevo or d.pjud_doc_token
@@ -1199,6 +1229,7 @@ def _automaticas(db: Session, ahora: datetime) -> list[tuple[DemandaPublica, str
             DemandaPublica.pdf_solicitado_at.is_(None),
             DemandaPublica.fecha_ingreso.isnot(None),
             or_(DemandaPublica.pdf_reintento_at.is_(None), DemandaPublica.pdf_reintento_at <= ahora),
+            rol_c_sql(),  # S33.1
         )
         .all()
     )
@@ -1267,13 +1298,25 @@ async def _pdf_automatico(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], 
 async def _pdf_con_modal(db, driver, ritmo: _Ritmo, d: DemandaPublica, html: str, resumen: dict,
                          estado: dict) -> None:
     """S30.2: the PDF read with the token of the modal just opened, stored and parsed (S27 code). An
-    unreadable PDF or a failed upload backs the causa off (S30.4)."""
+    unreadable PDF or a failed upload backs the causa off (S30.4).
+
+    S33.3: a modal without a "Texto Demanda" document is marked ``""`` (never retried, no PJUD action,
+    not a failure). A con_abogado causa's PDF is stored but never parsed (L27: no text kept).
+    """
     valor = pf.extraer_valor_demanda(html)
-    data = await _leer_pdf(db, driver, ritmo, valor) if valor else None
+    if not valor:
+        d.pdf_storage_key = SIN_PDF
+        d.pdf_intentos, d.pdf_reintento_at = 0, None
+        db.commit()
+        resumen["sin_texto_demanda"] = resumen.get("sin_texto_demanda", 0) + 1
+        estado["seguidos"] = 0
+        return
+    data = await _leer_pdf(db, driver, ritmo, valor)
     if data is None:  # PJUD answered the modal: an unreadable PDF is not a run failure
         _aplazar_pdf(db, d, ritmo, resumen)
         return
-    if _guardar_pdf(d, data):
+    guardado = _subir_pdf(d, data) if d.estado_confirmacion == CON_ABOGADO else _guardar_pdf(d, data)
+    if guardado:
         d.pdf_intentos, d.pdf_reintento_at = 0, None
         db.commit()
         resumen["pdfs"] += 1
@@ -1359,20 +1402,21 @@ def sin_marca_sql():
 
 
 def _filtro_trabajo(ahora: datetime, con_pdf: bool):
-    """S32.3 work of a search: a candidate still to confirm (not "no disponible", outside its S32.4
-    backoff) or, while the automatic PDF step is on (S32.6), a confirmed causa without a stored PDF
-    (outside its S30.4 backoff). Never a marked row (``sin_marca_sql``). A requested PDF is S29 work,
-    not the search's."""
+    """S32.3 work of a search: a C causa (S33.1) still to confirm (not "no disponible", outside its S32.4
+    backoff) or, while the automatic PDF step is on (S32.6), a reviewed causa without a stored PDF, with
+    or without a lawyer (S33.3), outside its S30.4 backoff. Never a marked row (``sin_marca_sql``). A
+    requested PDF is S29 work, not the search's."""
     candidata = and_(
         DemandaPublica.estado_confirmacion == POR_CONFIRMAR,
         or_(DemandaPublica.confirmacion_reintento_at.is_(None), DemandaPublica.confirmacion_reintento_at <= ahora),
     )
     sin_pdf = and_(
-        DemandaPublica.estado_confirmacion == CONFIRMADA,
+        DemandaPublica.estado_confirmacion.in_((CONFIRMADA, CON_ABOGADO)),
         DemandaPublica.pdf_storage_key.is_(None),
         or_(DemandaPublica.pdf_reintento_at.is_(None), DemandaPublica.pdf_reintento_at <= ahora),
     )
     return and_(
+        rol_c_sql(),
         DemandaPublica.fecha_ingreso.isnot(None),
         DemandaPublica.pdf_solicitado_at.is_(None),
         sin_marca_sql(),
@@ -1418,9 +1462,9 @@ def busqueda_activa_con_presupuesto(db: Session, hoy: date, ahora: datetime | No
 
 
 def _cola_de_busqueda(db: Session, busqueda_id: int, ahora: datetime, con_pdf: bool) -> list[tuple[DemandaPublica, str]]:
-    """S32.2: the active search's work in order. While a candidate is left, only the candidates
-    (confirm every causa first); then its confirmed causas without a PDF. Inside each phase, S28.3
-    priority matches first, then the newest fecha de ingreso."""
+    """S33.3: the active search's work in order, candidates and causas lacking their PDF together (one
+    pass each; S32.2's two phases are gone): S28.3 priority matches first, then the newest fecha de
+    ingreso."""
     valores = _valor_tribunal(db)
     filas = (
         db.query(DemandaPublica)
@@ -1430,8 +1474,6 @@ def _cola_de_busqueda(db: Session, busqueda_id: int, ahora: datetime, con_pdf: b
     )
     cola = [(d, valores[d.tribunal.strip().lower()]) for d in filas
             if not _marcada(d) and d.tribunal.strip().lower() in valores]
-    candidatas = [x for x in cola if x[0].estado_confirmacion == POR_CONFIRMAR]
-    cola = candidatas or cola
     prio = _prioritarias(db) if cola else set()
     cola.sort(key=lambda x: (x[0].id not in prio, -x[0].fecha_ingreso.toordinal(), x[1], x[0].id))
     return cola
@@ -1466,13 +1508,24 @@ def _paso(d: DemandaPublica) -> str:
     return "confirmar" if d.estado_confirmacion == POR_CONFIRMAR else "pdf"
 
 
+async def _una_pasada(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], d: DemandaPublica, fila,
+                      resumen: dict, estado: dict, *, con_pdf: bool) -> None:
+    """S33.3: one modal (the abogado result is stored) and, while the S32.6 switch is on, the "Texto
+    Demanda" PDF read right away with that modal's token, with or without a lawyer."""
+    html = await _abrir_modal(db, driver, ritmo, hoy, cap, fila)
+    await _confirmar_candidata(db, driver, ritmo, d, fila, html, resumen, estado, conservar_pdf=True)
+    if con_pdf:
+        await _pdf_con_modal(db, driver, ritmo, d, html, resumen, estado)
+
+
 async def _recorrer(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], cache: dict, cola: list,
-                    resumen: dict, estado: dict) -> bool:
+                    resumen: dict, estado: dict, *, con_pdf: bool = False) -> bool:
     """Work ``cola`` in order; True when the run must stop (daily cap, hourly budget, 3 failures in a row).
 
     Each causa's tribunal is searched (the answer reused while fresh, S28) and its modal opened: a
-    requested PDF is read right after it (S29.3), a candidate is confirmed (modal only, S29.1), a
-    confirmed causa gets its PDF + extractor (S30.2). A PJUD block propagates.
+    requested PDF is read right after it (S29.3); a candidate is confirmed and, with ``con_pdf``, its PDF
+    read in the same pass (S33.3); a reviewed causa without a PDF gets its PDF (+ extractor when sin
+    abogado, S30.2). A PJUD block propagates.
     """
     for d, valor in cola:
         if cap[0] <= 0:
@@ -1487,8 +1540,10 @@ async def _recorrer(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], cache:
                 _no_devuelta(db, d, ritmo, resumen, paso)
             elif paso == "pdf":
                 await _pdf_automatico(db, driver, ritmo, hoy, cap, d, fila, resumen, estado)
+            elif paso == "confirmar":
+                await _una_pasada(db, driver, ritmo, hoy, cap, d, fila, resumen, estado, con_pdf=con_pdf)
             else:
-                await _confirmar_una(db, driver, ritmo, hoy, cap, d, fila, resumen, estado, pedido=paso == "pedido")
+                await _confirmar_una(db, driver, ritmo, hoy, cap, d, fila, resumen, estado, pedido=True)
         except _SinPresupuestoHora:
             db.rollback()
             resumen["tope_hora"] = True
@@ -1506,19 +1561,19 @@ async def _recorrer(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], cache:
 async def trabajar_busqueda_activa(
     db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None, sleep=None, rng=None, reloj=None
 ) -> dict:
-    """S32: one search at a time, complete, inside the S22 hourly budget and the daily modal cap.
+    """S32/S33: one search at a time, complete, inside the S22 hourly budget and the daily modal cap.
 
     First the manual PDF requests of any search (S29.3, oldest first). Then the active search
-    (``busqueda_activa``): every candidate is confirmed (modal only: RUTs + sin-abogado result), and only
-    once none is left, while the S32.6 switch is on, the PDF + extractor of its confirmed causas (S30
-    steps). When it has no work left, the next active search starts in the same run. A failure backs the
-    causa off and the next one proceeds (S30.4/S32.4); 3 failures in a row stop the run. ``busquedas``
-    lists the searches worked, in order.
+    (``busqueda_activa``): each of its C causas is opened once, the abogado result stored and, while the
+    S32.6 switch is on, its "Texto Demanda" PDF read right away with that modal's token (S33.3), with or
+    without a lawyer. When it has no work left, the next active search starts in the same run. A failure
+    backs the causa off and the next one proceeds (S30.4/S32.4); 3 failures in a row stop the run. A search
+    is worked at most once per run (a causa opened at most once). ``busquedas`` lists the searches worked.
     """
     hoy = hoy or _chile_today()
     ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
     resumen: dict = {"confirmadas": 0, "con_abogado": 0, "no_disponibles": 0, "completadas": 0, "fallos": 0,
-                     "pdfs": 0, "busquedas": []}
+                     "pdfs": 0, "sin_texto_demanda": 0, "busquedas": []}
     estado = {"seguidos": 0}
     cap = [presupuesto_restante(db, hoy)]
     cache: dict = {}
@@ -1526,17 +1581,13 @@ async def trabajar_busqueda_activa(
     if await _recorrer(db, driver, ritmo, hoy, cap, cache, pedidos, resumen, estado):
         return resumen
     con_pdf = pdf_automatico_activo(db)
-    vistas: set[tuple[int, bool]] = set()
     fuera: set[int] = set()  # searches dropped by this run; the next search is worked instead
     while (b := busqueda_activa(db, ritmo.reloj(), excluir=fuera)) is not None:
+        fuera.add(b.id)  # worked once per run: a causa is opened at most once
         cola = _cola_de_busqueda(db, b.id, ritmo.reloj(), con_pdf)
-        fase = (b.id, bool(cola) and cola[0][0].estado_confirmacion == POR_CONFIRMAR)
-        if not cola or fase in vistas:  # a phase is worked once per run (a causa opened at most once)
-            fuera.add(b.id)
+        if not cola:
             continue
-        vistas.add(fase)
-        if b.id not in resumen["busquedas"]:
-            resumen["busquedas"].append(b.id)
-        if await _recorrer(db, driver, ritmo, hoy, cap, cache, cola, resumen, estado):
+        resumen["busquedas"].append(b.id)
+        if await _recorrer(db, driver, ritmo, hoy, cap, cache, cola, resumen, estado, con_pdf=con_pdf):
             break
     return resumen

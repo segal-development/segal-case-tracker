@@ -14,10 +14,8 @@ BASE = "/api/v1/publico/demandas/"
 TOKEN = "tok-secret-value-for-tests"
 CREADA = datetime(2026, 11, 30, 10, 0)
 INVALID = {"detail": "Link no válido."}
-# S31.1: the extractor's "Listado" columns (supersedes the S16/S24 item fields).
-COLUMNAS = [
-    "RUT DEMANDADO", "DV DEMANDADO", "NOMBRE DEMANDADO", "RUT DEMANDANTE", "NOMBRE DEMANDANTE", "URL PDF", "MONTO",
-]
+# S33.2: the "Listado" columns (supersede S31's 7 columns, which superseded the S16/S24 item fields).
+COLUMNAS = ["ROL", "FECHA", "CARATULADO", "TRIBUNAL"]
 
 
 @pytest.fixture
@@ -55,7 +53,8 @@ def _export(client, b, token=TOKEN):
 
 
 def _nombres(r):
-    return [i["NOMBRE DEMANDADO"] for i in r.json()["items"]]
+    """S33.2 exports the ROL again (S31 matched rows by the demandado named after it)."""
+    return [i["ROL"] for i in r.json()["items"]]
 
 
 def test_returns_every_item_beyond_50_without_paging(client, db, link):
@@ -69,14 +68,13 @@ def test_returns_every_item_beyond_50_without_paging(client, db, link):
 
 
 def test_item_has_only_the_listado_columns_and_never_the_texto(client, db, link):
-    """S31.1 supersedes S16/S24/S28.4/S29.4: no fecha, rol, tribunal, carátula, texto, estado or pdf_estado."""
+    """S33.2 (was S31.1): ROL, FECHA, CARATULADO, TRIBUNAL only; no texto, estado, pdf_estado nor parties."""
     b = _busq(db)
     _dem(db, "C-1-2026", b, texto="x" * 40000, tribunal="1º Juzgado")
     r = _export(client, b)
-    assert r.json()["items"] == [{
-        "RUT DEMANDADO": "", "DV DEMANDADO": "", "NOMBRE DEMANDADO": "C-1-2026",
-        "RUT DEMANDANTE": "", "NOMBRE DEMANDANTE": "", "URL PDF": "", "MONTO": "0",
-    }]
+    assert r.json()["items"] == [
+        {"ROL": "C-1-2026", "FECHA": "01/11/2026", "CARATULADO": "A / C-1-2026", "TRIBUNAL": "1º Juzgado"},
+    ]
     assert "x" * 100 not in r.text
 
 

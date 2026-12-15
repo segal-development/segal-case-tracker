@@ -1,4 +1,8 @@
-"""S31: the export in the extractor's "Listado" format (7 text columns, one row per causa)."""
+"""S33.2 (supersedes S31): the export's "Listado" sheet: ROL, FECHA, CARATULADO, TRIBUNAL, every cell text.
+
+The S31 tests here (7 columns, RUT split/join, URL PDF, MONTO, RUT switch) were rewritten for S33.2: the
+sheet has no RUT nor any other personal column, so the RUT switch no longer changes the export.
+"""
 import hashlib
 from datetime import date, datetime
 
@@ -14,9 +18,7 @@ from tests.services.test_pjud_busqueda_fecha import almacen, almacen_en_memoria 
 BASE = "/api/v1/publico/demandas/"
 TOKEN = "tok-secret-value-for-tests"  # noqa: S105 — test-only link token
 API = "https://api.example.test"
-COLUMNAS = [
-    "RUT DEMANDADO", "DV DEMANDADO", "NOMBRE DEMANDADO", "RUT DEMANDANTE", "NOMBRE DEMANDANTE", "URL PDF", "MONTO",
-]
+COLUMNAS = ["ROL", "FECHA", "CARATULADO", "TRIBUNAL"]
 # Fictitious parties only (no real person or company data).
 LIT = [
     {"participante": "DTE.", "persona": "JURIDICA", "nombre": "BANCO EJEMPLO S.A."},
@@ -79,11 +81,8 @@ def _get(client, b, **params):
     return r.json()
 
 
-def _url(d):
-    return f"{API}/api/v1/publico/demandas/{TOKEN}/pdf/{d.id}"
-
-
-def test_s31_1_exactly_the_seven_columns_in_order_and_sheet_listado(client, db):
+def test_s33_2_exactly_the_four_columns_in_order_and_sheet_listado(client, db):
+    """Was ``test_s31_1_exactly_the_seven_columns_in_order_and_sheet_listado``."""
     b = _busq(db)
     _dem(db, b)
     _dem(db, b, "C-2-2026", lit=[], ruts=None, monto=None, pdf=None)
@@ -91,30 +90,26 @@ def test_s31_1_exactly_the_seven_columns_in_order_and_sheet_listado(client, db):
     assert body["hoja"] == "Listado"
     assert body["columnas"] == COLUMNAS
     assert set(body) == {"hoja", "columnas", "items"}
-    assert [list(item) for item in body["items"]] == [COLUMNAS, COLUMNAS]  # no ROL, tribunal, fecha, carátula
+    assert [list(item) for item in body["items"]] == [COLUMNAS, COLUMNAS]
     vacia = _get(client, _busq(db))
     assert vacia == {"hoja": "Listado", "columnas": COLUMNAS, "items": []}
 
 
-@pytest.mark.parametrize(
-    ("rut_ddo", "rut_dte", "esperado"),
-    [
-        ("44.444.444-k", "55.555.555-5", ("44444444", "K", "555555555")),  # dots, dash, lowercase k
-        ("8.888.888-K", "7654321-K", ("8888888", "K", "7654321K")),  # 7-digit body, DV K both sides
-        ("11111111-1", "66.666.666-6", ("11111111", "1", "666666666")),  # no dots
-    ],
-)
-def test_s31_2_rut_split_for_demandado_and_joined_for_demandante(client, db, rut_ddo, rut_dte, esperado):
+@pytest.mark.parametrize("switch", [None, 0, 1])
+def test_s33_2_no_rut_nor_personal_column_whatever_the_switch(client, db, switch):
+    """Was ``test_s31_2_rut_split_for_demandado_and_joined_for_demandante``: S33.2 exports no RUT."""
     b = _busq(db)
-    ruts = [{"rol": "DTE.", "nombre": "BANCO EJEMPLO S.A.", "rut": rut_dte},
-            {"rol": "DDO.", "nombre": "FICTICIO UNO", "rut": rut_ddo}]
-    _dem(db, b, ruts=ruts)
-    _switch(db, 1)
-    item = _get(client, b)["items"][0]
-    assert (item["RUT DEMANDADO"], item["DV DEMANDADO"], item["RUT DEMANDANTE"]) == esperado
+    _dem(db, b)
+    if switch is not None:
+        _switch(db, switch)
+    r = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id})
+    assert r.status_code == 200
+    for fragmento in ("44444444", "44.444.444", "555555555", "55.555.555", "FICTICIO", "BANCO EJEMPLO"):
+        assert fragmento not in r.text
 
 
-def test_s31_2_every_cell_is_text(client, db):
+def test_s33_2_every_cell_is_text(client, db):
+    """Was ``test_s31_2_every_cell_is_text`` (same rule, the four S33.2 columns)."""
     b = _busq(db)
     _dem(db, b)
     _dem(db, b, "C-2-2026", lit=[], ruts=None, monto=None, pdf=None)
@@ -125,49 +120,30 @@ def test_s31_2_every_cell_is_text(client, db):
     assert all(isinstance(v, str) for item in items for v in item.values())
 
 
-def test_s31_3_one_row_per_causa_with_the_first_demandado_and_demandante(client, db):
+def test_s33_2_one_row_per_c_causa_with_rol_fecha_caratulado_tribunal(client, db):
+    """Was ``test_s31_3_one_row_per_causa_with_the_first_demandado_and_demandante``."""
     b = _busq(db)
-    d = _dem(db, b)
-    _switch(db, 1)
-    assert _get(client, b)["items"] == [{
-        "RUT DEMANDADO": "44444444", "DV DEMANDADO": "K", "NOMBRE DEMANDADO": "FICTICIO UNO",
-        "RUT DEMANDANTE": "555555555", "NOMBRE DEMANDANTE": "BANCO EJEMPLO S.A.",
-        "URL PDF": _url(d), "MONTO": "1500000",
-    }]
+    _dem(db, b, fecha=date(2026, 11, 2))
+    assert _get(client, b)["items"] == [
+        {"ROL": "C-1-2026", "FECHA": "02/11/2026", "CARATULADO": "A / B", "TRIBUNAL": "1º Juzgado"},
+    ]
 
 
-def test_s31_3_an_unknown_party_leaves_its_cells_empty(client, db):
+@pytest.mark.parametrize(("pdf", "monto"), [(True, 1500000), (None, None), ("", 2000000)])
+def test_s33_2_no_url_pdf_nor_monto(client, db, pdf, monto):
+    """Was ``test_s31_4_url_only_when_stored_and_monto_digits_or_0``: the PDFs now travel in the ZIP
+    (S33.4), so the sheet carries neither the link nor the monto."""
     b = _busq(db)
-    solo_ddo = [{"participante": "DDO.", "persona": "NATURAL", "nombre": "FICTICIO UNO"}]
-    _dem(db, b, lit=solo_ddo, ruts=[{"rol": "DDO.", "nombre": "FICTICIO UNO", "rut": "44.444.444-k"}])
-    _dem(db, b, "C-2-2026", lit=[], ruts=None)  # neither party known
-    _dem(db, b, "C-3-2026", ruts=[{"rol": "DDO.", "nombre": "FICTICIO UNO", "rut": "no es un rut"}])
-    _switch(db, 1)
-    items = _get(client, b)["items"]
-    vacio = {"RUT DEMANDANTE": "", "NOMBRE DEMANDANTE": ""}
-    assert {k: items[0][k] for k in vacio} == vacio
-    assert (items[0]["RUT DEMANDADO"], items[0]["NOMBRE DEMANDADO"]) == ("44444444", "FICTICIO UNO")
-    assert [items[1][k] for k in COLUMNAS[:5]] == ["", "", "", "", ""]
-    # A malformed RUT is never guessed: empty RUT cells, the name stays.
-    assert (items[2]["RUT DEMANDADO"], items[2]["DV DEMANDADO"], items[2]["RUT DEMANDANTE"]) == ("", "", "")
-    assert items[2]["NOMBRE DEMANDADO"] == "FICTICIO UNO"
+    _dem(db, b, pdf=pdf, monto=monto)
+    r = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id})
+    assert list(r.json()["items"][0]) == COLUMNAS
+    assert "/pdf/" not in r.text and str(monto or "x") not in r.text
 
 
-@pytest.mark.parametrize(("pdf", "monto", "url", "texto"), [
-    (True, 1500000, True, "1500000"),
-    (True, None, True, "0"),
-    (None, None, False, "0"),  # not stored yet
-    ("", 2000000, False, "2000000"),  # marked unreadable
-])
-def test_s31_4_url_only_when_stored_and_monto_digits_or_0(client, db, pdf, monto, url, texto):
-    b = _busq(db)
-    d = _dem(db, b, pdf=pdf, monto=monto)
-    item = _get(client, b)["items"][0]
-    assert item["URL PDF"] == (_url(d) if url else "")
-    assert item["MONTO"] == texto
-
-
-def test_s31_5_screen_filters_still_apply_and_switch_off_empties_rut_columns(client, db):
+def test_s33_2_screen_filters_still_apply(client, db):
+    """Was ``test_s31_5_screen_filters_still_apply_and_switch_off_empties_rut_columns``. S33.1: every C
+    causa of the search is listed, con_abogado included (its PDF is in the ZIP too); no RUT whatever
+    the switch."""
     b = _busq(db)
 
     def lit(nombre):
@@ -185,23 +161,15 @@ def test_s31_5_screen_filters_still_apply_and_switch_off_empties_rut_columns(cli
     db.commit()
     _dem(db, b, "C-4-2026", lit=lit("CUATRO"), ruts=ruts("CUATRO"), estado="con_abogado")
 
-    def nombres(**params):
-        return sorted(i["NOMBRE DEMANDADO"] for i in _get(client, b, **params)["items"])
+    def roles(**params):
+        return sorted(i["ROL"] for i in _get(client, b, **params)["items"])
 
-    assert nombres() == ["DOS", "TRES", "UNO"]  # con_abogado never exported
-    assert nombres(desde="2026-01-05", hasta="2026-01-05") == ["TRES", "UNO"]
-    assert nombres(q="arica") == ["DOS", "TRES"]
-    assert nombres(estado="nuevas") == ["DOS", "UNO"]
-    assert nombres(estado="vistas") == ["TRES"]
-    assert nombres(estado_confirmacion="por_confirmar") == ["DOS"]
-    assert nombres(estado_confirmacion="confirmadas", q="arica") == ["TRES"]
-
-    for valor in (None, 0, 2):  # only exactly 1 turns the RUT columns on
-        if valor is not None:
-            _switch(db, valor)
-        for item in _get(client, b)["items"]:
-            assert list(item) == COLUMNAS  # the columns stay
-            assert (item["RUT DEMANDADO"], item["DV DEMANDADO"], item["RUT DEMANDANTE"]) == ("", "", "")
-            assert item["NOMBRE DEMANDADO"]
+    assert roles() == ["C-1-2026", "C-2-2026", "C-3-2026", "C-4-2026"]  # S33.1: con_abogado too
+    assert roles(desde="2026-01-05", hasta="2026-01-05") == ["C-1-2026", "C-3-2026"]
+    assert roles(q="arica") == ["C-2-2026", "C-3-2026"]
+    assert roles(estado="nuevas") == ["C-1-2026", "C-2-2026", "C-4-2026"]
+    assert roles(estado="vistas") == ["C-3-2026"]
+    assert roles(estado_confirmacion="por_confirmar") == ["C-2-2026"]
+    assert roles(estado_confirmacion="confirmadas", q="arica") == ["C-3-2026"]
     _switch(db, 1)
-    assert {i["RUT DEMANDADO"] for i in _get(client, b)["items"]} == {"44444444"}
+    assert all(list(i) == COLUMNAS for i in _get(client, b)["items"])  # the RUT switch adds nothing

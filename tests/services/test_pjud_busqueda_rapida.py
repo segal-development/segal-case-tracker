@@ -184,7 +184,10 @@ async def test_failed_reopen_keeps_the_row_pending_and_brakes_after_three(db):
 
 @pytest.mark.asyncio
 async def test_export_and_viewer_work_with_rows_without_a_stored_pdf(db, client):
-    """Was ``..._modal_only_rows``: such rows (PDF unreadable at search time) have no URL PDF (S27.2)."""
+    """Was ``..._modal_only_rows``: such rows (PDF unreadable at search time) still export and open.
+
+    S33.2 supersedes the S31 assertions (URL PDF / MONTO / NOMBRE DEMANDADO): the export now has only
+    ROL, FECHA, CARATULADO and TRIBUNAL, every cell text, one row per C causa."""
     import hashlib
 
     from app.models.busqueda_publica import BusquedaPublica as BP
@@ -198,8 +201,8 @@ async def test_export_and_viewer_work_with_rows_without_a_stored_pdf(db, client)
     r = client.get(f"/api/v1/publico/demandas/{tok}/export?busqueda_id={b.id}")
     assert r.status_code == 200
     items = r.json()["items"]
-    assert items and all(i["URL PDF"] == "" and i["MONTO"] == "0" for i in items)
-    assert all(i["NOMBRE DEMANDADO"] for i in items)
+    assert items and all(list(i) == ["ROL", "FECHA", "CARATULADO", "TRIBUNAL"] for i in items)
+    assert all(i["ROL"].startswith("C-") and i["FECHA"] and i["TRIBUNAL"] for i in items)
     d = _dem(db, "C-1002-2026")
     v = client.get(f"/api/v1/publico/demandas/{tok}/{d.id}")
     assert v.status_code == 200 and v.json()["petitorio"] == [] and v.json()["texto_demanda"] is None
