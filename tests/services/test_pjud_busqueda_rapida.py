@@ -55,10 +55,10 @@ async def _proc(db, drv, b, **kw):
 
 
 # --- S3.1 pacing -----------------------------------------------------------------------------------
-def test_defaults_no_daily_cap_and_90_actions_per_hour():
+def test_defaults_no_daily_cap_and_180_actions_per_hour():
     f = settings.model_fields
     assert f["PUBLICO_FECHA_MAX_DETALLES"].default == 0
-    assert f["PUBLICO_MAX_ACCIONES_HORA"].default == 90
+    assert f["PUBLICO_MAX_ACCIONES_HORA"].default == 180
     assert f["PUBLICO_PAUSA_TRIBUNAL_S"].default == 60 and f["PUBLICO_PAUSA_DETALLE_S"].default == 20
 
 

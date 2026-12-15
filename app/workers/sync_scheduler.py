@@ -632,8 +632,10 @@ async def _run_publico_busqueda(db: Session) -> dict:
     S28.5: the run keeps working until the hour's budget or the work is exhausted. The listing of the
     active search goes first (S28.1); in the same browser session, once no search has runnable
     listing work (listed, or paused by its brake), the confirmation queue (S28.2) runs inside the
-    remaining budget, re-checking first that tracking is healthy (estacion-resiliencia S2). S30.3: the
-    automatic PDF queue goes last, in the same session, once nothing is left to confirm or request.
+    remaining budget, re-checking first that tracking is healthy (estacion-resiliencia S2). S32: while a
+    search has work, that work goes there instead: manual PDF requests first, then the active search
+    (every causa confirmed, then its PDFs), one search after another. S30.3: once no search has work, the
+    S28 queue and then the automatic PDF queue serve what no search owns, in the same session.
     """
     from app.scrapper.pjud.civil import CivilScraper
     from app.scrapper.pjud.publico_fecha import PublicoFechaDriver
@@ -661,6 +663,13 @@ async def _run_publico_busqueda(db: Session) -> dict:
             stats["busqueda_id"] = busqueda.id
             if listado.get("tope_hora"):
                 return stats
+        if svc.siguiente_busqueda(db) is None and svc.busqueda_activa_con_presupuesto(db, svc._chile_today()):
+            if svc.seguimiento_fallando(db):
+                logger.info("Publico fecha: búsqueda activa omitida, el seguimiento está fallando")
+                return stats
+            stats["busqueda_activa"] = await svc.trabajar_busqueda_activa(db, driver)
+        if svc.busqueda_activa(db) is not None:  # S32.1: the global queues wait for the searches
+            return stats
         if svc.siguiente_busqueda(db) is None and svc.confirmacion_con_presupuesto(db, svc._chile_today()):
             if svc.seguimiento_fallando(db):
                 logger.info("Publico fecha: confirmación omitida, el seguimiento está fallando")
@@ -684,8 +693,8 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
 
     Master switch ``PUBLICO_FECHA_ENABLED``; also needs ``PJUD_SCRAPING_ENABLED``, an allowed
     egress and to be outside the 03:30-04:30 restart window. Runs only when there is something
-    to do (stale catalogue, a search with listing work, or confirmation / automatic PDF work with
-    budget left) and never while tracking is failing nor during the PJUD block pause. SAFE-FAIL.
+    to do (stale catalogue, a search with listing work, or active-search / confirmation / automatic PDF
+    work with budget left) and never while tracking is failing nor during the PJUD block pause. SAFE-FAIL.
     """
     global _publico_busy
     if not settings.PUBLICO_FECHA_ENABLED or not settings.PJUD_SCRAPING_ENABLED:
@@ -704,7 +713,9 @@ async def _procesar_busquedas_publicas(db: Session) -> None:
 
         listado = svc.siguiente_busqueda(db) is not None
         confirmacion = not listado and (
-            svc.confirmacion_con_presupuesto(db, now.date()) or svc.pdf_automatico_con_presupuesto(db, now.date())
+            svc.busqueda_activa_con_presupuesto(db, now.date())
+            or svc.confirmacion_con_presupuesto(db, now.date())
+            or svc.pdf_automatico_con_presupuesto(db, now.date())
         )
         if not listado and not confirmacion and not _catalogo_due(db):
             return

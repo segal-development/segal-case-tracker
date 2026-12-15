@@ -897,3 +897,204 @@ async def test_pace_stays_at_the_budget_when_detalle_tokens_expire(db, monkeypat
     horas = ("2026-12-09T10", "2026-12-09T11", "2026-12-09T12")
     assert [utiles[h] >= 81 for h in horas] == [True, True, True], (utiles, vencidos)
     assert sum(vencidos.values()) == 0, vencidos
+
+
+# --- S32: one search at a time, complete ----------------------------------------------------------
+def _de_busqueda(db, rol="C-5-2026", estado="por_confirmar"):
+    """A listed search with one causa still to confirm (work of the active search)."""
+    from app.models.busqueda_publica import BusquedaPublicaDemanda
+    from app.models.demanda_publica import DemandaPublica
+
+    b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["1"], estado="lista")
+    d = DemandaPublica(rol=rol, tribunal="A", caratulado="x", fecha_ingreso=date(2026, 11, 1), litigantes=[],
+                       estado_confirmacion=estado)
+    db.add_all([b, d])
+    db.flush()
+    db.add(BusquedaPublicaDemanda(busqueda_id=b.id, demanda_id=d.id))
+    db.commit()
+    return b
+
+
+def _registrar_colas(monkeypatch, calls):
+    from app.services import pjud_busqueda_fecha as svc
+
+    async def fake_activa(_db, driver, **kw):
+        calls.append("activa")
+        return {"pdfs": 1}
+
+    async def fake_confirmar(_db, driver, **kw):
+        calls.append("confirmar")
+        return {}
+
+    async def fake_auto(_db, driver, **kw):
+        calls.append("auto")
+        return {}
+
+    async def fake_procesar(_db, driver, b, **kw):
+        calls.append("listar")
+        b.estado = "lista"
+        _db.commit()
+        return {}
+
+    monkeypatch.setattr(svc, "trabajar_busqueda_activa", fake_activa)
+    monkeypatch.setattr(svc, "confirmar_pendientes", fake_confirmar)
+    monkeypatch.setattr(svc, "descargar_pdfs_automaticos", fake_auto)
+    monkeypatch.setattr(svc, "procesar_busqueda", fake_procesar)
+
+
+async def _correr(db, calls):
+    scraper, driver = _fakes(calls)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        return await ss._run_publico_busqueda(db)
+
+
+@pytest.mark.asyncio
+async def test_run_works_the_active_search_instead_of_the_global_queues(db, monkeypatch):
+    """S32.1: while a search has work, the run serves it (requests first, inside the worker) and the
+    global confirmation and automatic PDF queues wait."""
+    _catalogo(db)
+    _de_busqueda(db)
+    calls: list = []
+    _registrar_colas(monkeypatch, calls)
+    stats = await _correr(db, calls)
+    assert calls == ["activa"] and stats["busqueda_activa"] == {"pdfs": 1}
+
+
+@pytest.mark.asyncio
+async def test_preserve_the_listing_goes_before_the_active_search(db, monkeypatch):
+    _catalogo(db)
+    _de_busqueda(db)
+    _pendiente(db)
+    calls: list = []
+    _registrar_colas(monkeypatch, calls)
+    await _correr(db, calls)
+    assert calls == ["listar", "activa"]
+
+
+@pytest.mark.asyncio
+async def test_preserve_without_any_search_work_the_global_queues_run_as_before(db, monkeypatch):
+    _catalogo(db)
+    _guardada(db)  # not linked to any search; confirmed without a PDF, so the S30 queue follows
+    calls: list = []
+    _registrar_colas(monkeypatch, calls)
+    await _correr(db, calls)
+    assert calls == ["confirmar", "auto"]
+
+
+@pytest.mark.asyncio
+async def test_preserve_tracking_failing_keeps_the_active_search_waiting(db, monkeypatch):
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    _de_busqueda(db)
+    calls: list = []
+    _registrar_colas(monkeypatch, calls)
+    monkeypatch.setattr(svc, "seguimiento_fallando", lambda _db: True)
+    await _correr(db, calls)
+    assert calls == []
+    run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_preserve_the_pjud_pause_and_the_hourly_ledger_hold_the_active_search(db, monkeypatch):
+    from app.models.busqueda_fecha_run import BusquedaFechaRun
+    from app.services import pjud_busqueda_fecha as svc
+
+    _catalogo(db)
+    _de_busqueda(db, estado="confirmada_sin_abogado")  # confirmed, PDF still to read
+    run, _ = await _hook(db)
+    run.assert_awaited_once()
+    with patch.object(ss, "_pjud_en_pausa", return_value=True):
+        run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 1, raising=False)
+    db.add(BusquedaFechaRun(fecha=NOW.date(), corte="0", status="done", started_at=datetime.utcnow(),
+                            contadores={"acciones_por_hora": {NOW.strftime("%Y-%m-%dT%H"): 1}}))
+    db.commit()
+    monkeypatch.setattr(svc, "_hora_chile", lambda t: NOW)
+    assert svc.busqueda_activa_con_presupuesto(db, NOW.date()) is False
+    run, _ = await _hook(db)
+    run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_run_completes_one_search_then_the_next_then_the_loose_causas(db, monkeypatch):
+    """S32.1/S32.2 end to end: search A (older) is fully confirmed, then its PDFs are read; then search
+    B the same way; a causa linked to no search is served afterwards by the S28 queue."""
+    from app.models.busqueda_publica import BusquedaPublicaDemanda
+    from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica
+    from app.services import pjud_busqueda_fecha as svc
+    from tests.services.test_pjud_busqueda_fecha import TRIB
+    from tests.services.test_pjud_busqueda_pdf_pedido import Registro
+
+    monkeypatch.setattr(settings, "PUBLICO_FECHA_MAX_DETALLES", 0, raising=False)
+    monkeypatch.setattr(settings, "PUBLICO_PAUSA_DETALLE_S", 0)
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 0)
+    monkeypatch.setattr(svc, "extraer_texto_pdf", lambda data: "TEXTO")
+    db.add(TribunalPublico(value="259", nombre=TRIB, actualizado_at=datetime.utcnow()))
+    a = BusquedaPublica(desde=date(2026, 11, 24), hasta=date(2026, 11, 26), tribunales=["259"], estado="lista",
+                        creada_at=datetime(2026, 11, 20, 10, 0))
+    b = BusquedaPublica(desde=date(2026, 11, 24), hasta=date(2026, 11, 26), tribunales=["259"], estado="lista",
+                        creada_at=datetime(2026, 11, 22, 10, 0))
+    db.add_all([b, a])
+    filas = {
+        "C-1002-2026": (date(2026, 11, 25), a),
+        "C-1003-2026": (date(2026, 11, 25), b),
+        "C-1004-2026": (date(2026, 11, 24), None),
+    }
+    for rol, (fecha, busq) in filas.items():
+        d = DemandaPublica(rol=rol, tribunal=TRIB, caratulado="x", fecha_ingreso=fecha, litigantes=[],
+                           estado_confirmacion=POR_CONFIRMAR)
+        db.add(d)
+        db.flush()
+        if busq is not None:
+            db.add(BusquedaPublicaDemanda(busqueda_id=busq.id, demanda_id=d.id))
+    db.commit()
+    drv = Registro()
+
+    class FakeScraper:
+        def __init__(self, headless=True):
+            pass
+
+        async def open_public_page(self):
+            return object()
+
+        async def stop(self):
+            pass
+
+    with patch("app.scrapper.pjud.civil.CivilScraper", FakeScraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", lambda page: drv):
+        stats = await ss._run_publico_busqueda(db)
+    pasos = [e for e in drv.eventos if not e.startswith("buscar:")]
+    assert pasos == ["modal:C-1002-2026", "modal:C-1002-2026", "pdf:FAKE.JWT.DEMANDA-2",
+                     "modal:C-1003-2026", "modal:C-1003-2026", "pdf:FAKE.JWT.DEMANDA-3",
+                     "modal:C-1004-2026"]
+    assert stats["busqueda_activa"]["busquedas"] == [a.id, b.id] and stats["busqueda_activa"]["pdfs"] == 2
+    db.expire_all()
+    estados = {d.rol: (d.estado_confirmacion, bool(d.pdf_storage_key)) for d in db.query(DemandaPublica)}
+    assert estados == {"C-1002-2026": (CONFIRMADA, True), "C-1003-2026": (CONFIRMADA, True),
+                       "C-1004-2026": (CON_ABOGADO, False)}
+
+
+@pytest.mark.asyncio
+async def test_with_the_pdf_switch_off_a_fully_confirmed_search_triggers_no_run(db):
+    """S32.6: at 0 the automatic PDF step is skipped, so a search whose causas are all confirmed is done."""
+    from app.models.demanda_publica import DemandaPublica
+    from app.services import app_settings
+
+    _catalogo(db)
+    _de_busqueda(db, estado="confirmada_sin_abogado")
+    d = db.query(DemandaPublica).one()
+    d.partes_rut = [{"rol": "DDO.", "nombre": "N", "rut": "1-9"}]  # confirmed with its RUTs, no PDF
+    db.commit()
+    run, _ = await _hook(db)
+    run.assert_awaited_once()  # switch on (default): its PDF is still work
+    app_settings.set_int(db, app_settings.KEY_DEMANDAS_PDF_AUTOMATICO, 0)
+    db.commit()
+    run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()

@@ -89,3 +89,8 @@ class DemandaPublica(Base):
     # ``pdf_reintento_at`` (naive UTC) = not retried automatically before this. Both reset once stored.
     pdf_intentos = Column(Integer, nullable=False, default=0, server_default="0")
     pdf_reintento_at = Column(DateTime, nullable=True)
+    # S32.4: backoff of a failed confirmation (same schedule as S30.4). ``confirmacion_intentos`` =
+    # consecutive failed confirmations of a ``por_confirmar`` causa; ``confirmacion_reintento_at`` (naive
+    # UTC) = not retried before this. Both reset once the causa is confirmed either way.
+    confirmacion_intentos = Column(Integer, nullable=False, default=0, server_default="0")
+    confirmacion_reintento_at = Column(DateTime, nullable=True)
