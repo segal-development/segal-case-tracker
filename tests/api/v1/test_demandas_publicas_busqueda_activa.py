@@ -168,3 +168,31 @@ def test_with_the_pdf_switch_off_a_confirmed_search_has_nothing_pending(client, 
     assert item["progreso"] == {"total": 1, "confirmadas": 1, "con_pdf": 0, "pendientes": 0}
     r = client.put(BASE + TOKEN + ACTIVA.format(id=a.id))
     assert r.status_code == 409 and r.json() == {"detail": TERMINADA}
+
+
+def _con_partes(db, d, partes):
+    d.partes_rut = partes
+    db.commit()
+
+
+def test_progreso_pendientes_excludes_rows_marked_with_empty_partes_rut(client, db, link):
+    """B1: ``partes_rut == []`` is a done marker the station never retries, so it is not pending."""
+    a = _busqueda(db, datetime(2026, 11, 20, 10, 0))
+    _con_partes(db, _dem(db, a, "C-1-2026", CONFIRMADA), [])  # confirmed, no PDF, marked
+    _con_partes(db, _dem(db, a, "C-2-2026", POR_CONFIRMAR), [])  # candidate marked
+    item = _items(client)[a.id]
+    assert item["progreso"] == {"total": 2, "confirmadas": 1, "con_pdf": 0, "pendientes": 0}
+    assert item["activa"] is False
+    r = client.put(BASE + TOKEN + ACTIVA.format(id=a.id))
+    assert r.status_code == 409 and r.json() == {"detail": TERMINADA}
+
+
+def test_preserve_progreso_counts_rows_in_backoff_and_rows_lacking_ruts_as_pending(client, db, link):
+    a = _busqueda(db, datetime(2026, 11, 20, 10, 0))
+    d1 = _dem(db, a, "C-1-2026", CONFIRMADA)  # partes_rut NULL: still to complete
+    d2 = _dem(db, a, "C-2-2026", POR_CONFIRMAR)
+    d1.pdf_intentos, d1.pdf_reintento_at = 1, datetime(2100, 1, 1)
+    d2.confirmacion_intentos, d2.confirmacion_reintento_at = 1, datetime(2100, 1, 1)
+    _con_partes(db, _dem(db, a, "C-3-2026", CONFIRMADA, clave="demandas-publicas/3.pdf"), [])
+    db.commit()
+    assert _items(client)[a.id]["progreso"] == {"total": 3, "confirmadas": 2, "con_pdf": 1, "pendientes": 2}

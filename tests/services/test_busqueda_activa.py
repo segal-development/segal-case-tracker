@@ -365,3 +365,132 @@ async def test_preserve_the_daily_modal_cap_stops_the_active_search(db, monkeypa
     r = await _activa(db, drv)
     assert r.get("tope") is True and _modales(drv) == ["modal:C-1002-2026"]
     assert svc.busqueda_activa_con_presupuesto(db, HOY, AHORA) is False
+
+
+# --- B1 (PR #524): a marked row is never work, a dropped search never ends the run --------------------
+class SinLitigantes(Registro):
+    """The modal of ``vacios`` comes back without a parsable Litigantes pane and without a PDF token."""
+
+    def __init__(self, *, vacios=(), **kw):
+        super().__init__(**kw)
+        self.vacios = set(vacios)
+
+    async def abrir_detalle(self, fila):
+        if fila.rol in self.vacios:
+            self.eventos.append(f"modal:{fila.rol}")
+            return "<div></div>"
+        return await super().abrir_detalle(fila)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("estado", [CONFIRMADA, POR_CONFIRMAR])
+async def test_s32_4_confirmed_row_with_empty_partes_rut_never_blocks_the_next_search(db, estado):
+    """``partes_rut == []`` is a done marker (``_marcada``): the queue skips the row, so it is never work.
+    The por_confirmar variant is the same marker on a candidate."""
+    _catalogo(db)
+    a = _busqueda(db, dias_atras=3)
+    b = _busqueda(db, dias_atras=1)
+    marcada = _fila(db, "C-1004-2026", a, estado=estado)
+    marcada.partes_rut = []
+    db.commit()
+    _fila(db, "C-1002-2026", b)
+    assert _activa_id(db) == b.id
+    drv = Registro()
+    r = await _activa(db, drv)
+    assert _modales(drv) == ["modal:C-1002-2026", "modal:C-1002-2026"]
+    assert r["busquedas"] == [b.id]
+    assert _activa_id(db) is None
+    assert svc.busqueda_activa_con_presupuesto(db, HOY, AHORA) is False
+
+
+@pytest.mark.asyncio
+async def test_s32_4_state_arises_from_the_code_and_then_stalls(db):
+    """A confirmed row lacking RUTs whose modal has no parsable Litigantes is written ``partes_rut=[]``
+    by ``_completar_confirmada``; once its PDF backoff ends it must not hold the next search back."""
+    _catalogo(db)
+    a = _busqueda(db, dias_atras=3)
+    d = _fila(db, "C-1004-2026", a, estado=CONFIRMADA)
+    d.partes_rut = None
+    db.commit()
+    drv = SinLitigantes(vacios=("C-1004-2026",))
+    await _activa(db, drv)
+    d = _dem(db, "C-1004-2026")
+    assert (d.partes_rut, d.pdf_storage_key, d.pdf_intentos) == ([], None, 1)  # the state the code produces
+    b = _busqueda(db, dias_atras=1)  # a newer search listed afterwards
+    _fila(db, "C-1002-2026", b)
+    later = AHORA + 2 * svc.PDF_AUTO_ESPERA  # the PDF backoff of C-1004 is over
+    assert _activa_id(db, later) == b.id
+    drv2 = Registro()
+    await _activa(db, drv2, ahora=later)
+    assert _modales(drv2) == ["modal:C-1002-2026", "modal:C-1002-2026"]
+    assert svc.busqueda_activa_con_presupuesto(db, HOY, later) is False
+    assert svc.hay_pdf_automatico(db, later) is False
+
+
+class _Reloj:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class Adelanta(Registro):
+    """Every modal takes 2 hours of fake clock, so a 1 h backoff expires in the middle of the run."""
+
+    def __init__(self, reloj, **kw):
+        super().__init__(**kw)
+        self.reloj = reloj
+
+    async def abrir_detalle(self, fila):
+        self.reloj.t += timedelta(hours=2)
+        return await super().abrir_detalle(fila)
+
+
+@pytest.mark.asyncio
+async def test_s32_1_a_search_dropped_mid_run_does_not_end_the_run(db):
+    """Search A's failed candidate leaves its backoff mid-run: A is not worked again in this run (each
+    candidate opened at most once), and the run goes on with search B instead of ending."""
+    _catalogo(db)
+    a = _busqueda(db, dias_atras=3)
+    b = _busqueda(db, dias_atras=1)
+    _fila(db, "C-1002-2026", a)  # fails at +2 h, backed off until +3 h
+    _fila(db, "C-1003-2026", a)  # confirmed at +4 h: A is active again (C-1002 left its backoff)
+    _fila(db, "C-1001-2026", b)
+    _sin_pdf_automatico(db)  # only the confirmation phase, to keep the trace short
+    reloj = _Reloj(AHORA)
+    drv = Adelanta(reloj, fail_modal=("C-1002-2026",))
+    r = await svc.trabajar_busqueda_activa(db, drv, hoy=HOY, reloj=reloj)
+    assert _modales(drv) == ["modal:C-1002-2026", "modal:C-1003-2026", "modal:C-1001-2026"]
+    assert r["busquedas"] == [a.id, b.id]
+
+
+# --- PRESERVE: verifier regression probes ---------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_preserve_a_candidate_is_opened_at_most_once_per_run_even_if_its_backoff_expires(db):
+    _catalogo(db)
+    a = _busqueda(db)
+    _fila(db, "C-1002-2026", a)
+    _fila(db, "C-1003-2026", a)
+    reloj = _Reloj(AHORA)
+    drv = Adelanta(reloj, fail_modal=("C-1002-2026",))
+    await svc.trabajar_busqueda_activa(db, drv, hoy=HOY, reloj=reloj)
+    assert _modales(drv).count("modal:C-1002-2026") == 1
+    assert _dem(db, "C-1002-2026").confirmacion_intentos == 1
+
+
+@pytest.mark.asyncio
+async def test_preserve_the_hourly_ledger_counts_every_action_and_overshoots_by_at_most_one(db, monkeypatch):
+    tope = 4
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", tope)
+    _catalogo(db)
+    a = _busqueda(db)
+    _fila(db, "C-1002-2026", a)
+    _fila(db, "C-1003-2026", a)
+    drv = Registro()
+    r = await _activa(db, drv)
+    assert r.get("tope_hora") is True
+    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", "modal:C-1003-2026",
+                           "modal:C-1002-2026", f"pdf:{DOC_2}"]
+    usadas = svc.acciones_usadas_hora(db, AHORA)
+    assert usadas == len(drv.eventos) and usadas <= tope + 1  # the PDF after a paid modal never blocks

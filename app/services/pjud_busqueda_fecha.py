@@ -28,7 +28,7 @@ import random
 import re
 from datetime import UTC, date, datetime, time, timedelta
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import Text, and_, cast, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1348,13 +1348,23 @@ async def descargar_pdfs_automaticos(
 
 
 # --- S32 one search at a time, complete ------------------------------------------------------------
+def sin_marca_sql():
+    """SQL twin of ``not _marcada(d)``, NULL-safe: ``pdf_storage_key`` is not "" and ``partes_rut`` is
+    not ``[]``. The has-work filter, the queue and the page's ``pendientes`` all use it, so a row the
+    queue skips is never counted as work (B1, PR #524)."""
+    return and_(
+        or_(DemandaPublica.pdf_storage_key.is_(None), DemandaPublica.pdf_storage_key != SIN_PDF),
+        func.coalesce(cast(DemandaPublica.partes_rut, Text), "") != "[]",
+    )
+
+
 def _filtro_trabajo(ahora: datetime, con_pdf: bool):
     """S32.3 work of a search: a candidate still to confirm (not "no disponible", outside its S32.4
     backoff) or, while the automatic PDF step is on (S32.6), a confirmed causa without a stored PDF
-    (not marked, outside its S30.4 backoff). A requested PDF is S29 work, not the search's."""
+    (outside its S30.4 backoff). Never a marked row (``sin_marca_sql``). A requested PDF is S29 work,
+    not the search's."""
     candidata = and_(
         DemandaPublica.estado_confirmacion == POR_CONFIRMAR,
-        or_(DemandaPublica.pdf_storage_key.is_(None), DemandaPublica.pdf_storage_key != SIN_PDF),
         or_(DemandaPublica.confirmacion_reintento_at.is_(None), DemandaPublica.confirmacion_reintento_at <= ahora),
     )
     sin_pdf = and_(
@@ -1365,6 +1375,7 @@ def _filtro_trabajo(ahora: datetime, con_pdf: bool):
     return and_(
         DemandaPublica.fecha_ingreso.isnot(None),
         DemandaPublica.pdf_solicitado_at.is_(None),
+        sin_marca_sql(),
         or_(candidata, sin_pdf) if con_pdf else candidata,
     )
 
@@ -1382,10 +1393,14 @@ def _busquedas_con_trabajo(db: Session, ahora: datetime, con_pdf: bool) -> set[i
     return {bid for bid, trib in filas if (trib or "").strip().lower() in valores}
 
 
-def busqueda_activa(db: Session, ahora: datetime | None = None) -> BusquedaPublica | None:
-    """S32.3: the search chosen through the link while it has work; else the oldest one with work."""
+def busqueda_activa(db: Session, ahora: datetime | None = None, *, excluir: set[int] | None = None,
+                    ) -> BusquedaPublica | None:
+    """S32.3: the search chosen through the link while it has work; else the oldest one with work.
+
+    ``excluir``: searches already dropped by the current run (the next one is chosen instead).
+    """
     ahora = ahora or datetime.utcnow()
-    ids = _busquedas_con_trabajo(db, ahora, pdf_automatico_activo(db))
+    ids = _busquedas_con_trabajo(db, ahora, pdf_automatico_activo(db)) - (excluir or set())
     if not ids:
         return None
     query = db.query(BusquedaPublica).filter(BusquedaPublica.id.in_(ids))
@@ -1512,11 +1527,13 @@ async def trabajar_busqueda_activa(
         return resumen
     con_pdf = pdf_automatico_activo(db)
     vistas: set[tuple[int, bool]] = set()
-    while (b := busqueda_activa(db, ritmo.reloj())) is not None:
+    fuera: set[int] = set()  # searches dropped by this run; the next search is worked instead
+    while (b := busqueda_activa(db, ritmo.reloj(), excluir=fuera)) is not None:
         cola = _cola_de_busqueda(db, b.id, ritmo.reloj(), con_pdf)
         fase = (b.id, bool(cola) and cola[0][0].estado_confirmacion == POR_CONFIRMAR)
-        if not cola or fase in vistas:  # safety: a phase is worked once per run
-            break
+        if not cola or fase in vistas:  # a phase is worked once per run (a causa opened at most once)
+            fuera.add(b.id)
+            continue
         vistas.add(fase)
         if b.id not in resumen["busquedas"]:
             resumen["busquedas"].append(b.id)

@@ -222,17 +222,18 @@ def _progreso_vacio() -> dict:
     return {"total": 0, "confirmadas": 0, "con_pdf": 0, "pendientes": 0}
 
 
-def _sumar_progreso(p: dict, estado: str, clave: str | None, con_pdf: bool) -> None:
+def _sumar_progreso(p: dict, estado: str, clave: str | None, sin_marca: bool, con_pdf: bool) -> None:
     """S32.5: ``total`` every linked causa (con_abogado included: reviewed), ``confirmadas`` the
     confirmed sin abogado, ``con_pdf`` those with a stored PDF, ``pendientes`` what the station still
-    has to do: a candidate not marked "no disponible" and, while the S32.6 switch is on, a confirmed
-    causa without a PDF (not marked unreadable). Rows in backoff are still pending."""
+    has to do: a candidate and, while the S32.6 switch is on, a confirmed causa without a PDF. A marked
+    row (``sin_marca`` false: PDF "" or ``partes_rut`` []) is never retried, so never pending (B1).
+    Rows in backoff are still pending."""
     p["total"] += 1
     if estado == CONFIRMADA:
         p["confirmadas"] += 1
         p["con_pdf"] += 1 if clave else 0
-        p["pendientes"] += 1 if con_pdf and clave is None else 0
-    elif estado == POR_CONFIRMAR and clave != "":
+        p["pendientes"] += 1 if con_pdf and clave is None and sin_marca else 0
+    elif estado == POR_CONFIRMAR and sin_marca:
         p["pendientes"] += 1
 
 
@@ -247,7 +248,7 @@ def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
     if not ids:
         return out
     con_pdf = busqueda_svc.pdf_automatico_activo(db)
-    for bid, creada, vista, encontrada, estado, clave in (
+    for bid, creada, vista, encontrada, estado, clave, sin_marca in (
         db.query(
             BusquedaPublicaDemanda.busqueda_id,
             BusquedaPublica.creada_at,
@@ -255,6 +256,7 @@ def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
             DemandaPublica.encontrada_at,
             DemandaPublica.estado_confirmacion,
             DemandaPublica.pdf_storage_key,
+            busqueda_svc.sin_marca_sql(),  # the station's own has-work predicate
         )
         .join(BusquedaPublica, BusquedaPublica.id == BusquedaPublicaDemanda.busqueda_id)
         .join(DemandaPublica, DemandaPublica.id == BusquedaPublicaDemanda.demanda_id)
@@ -262,7 +264,7 @@ def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
         .all()
     ):
         c = out[bid]
-        _sumar_progreso(c["progreso"], estado, clave, con_pdf)
+        _sumar_progreso(c["progreso"], estado, clave, bool(sin_marca), con_pdf)
         if estado == CON_ABOGADO:
             c["con_abogado"] += 1
             continue
