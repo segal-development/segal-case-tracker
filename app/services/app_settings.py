@@ -47,6 +47,12 @@ KEY_IPS_AUTO = "estacion_ips_auto"
 #: until Carla confirms the data use. Never affects the screen endpoints (they never return RUTs).
 KEY_DEMANDAS_RUT_EN_EXCEL = "demandas_publicas_rut_en_excel"
 
+#: S32.6: 1 (default, absent) = the station reads the PDF + extractor of every confirmed public causa
+#: (S30/S32.2); 0 = that automatic step is skipped and a search is done once every causa is confirmed.
+#: Manual "Traer PDF" requests (S29) are served either way. Read by app/services/pjud_busqueda_fecha.py.
+KEY_DEMANDAS_PDF_AUTOMATICO = "demandas_publicas_pdf_automatico"
+DEFAULT_DEMANDAS_PDF_AUTOMATICO = 1
+
 #: Reconciliation by tribunal (S5; text setting): "on" removes the rows a verified PJUD detail
 #: lacks; absent or anything else = dry run (count only). Read through
 #: app/services/reconciliacion_tribunal.py, written by the admin endpoint.

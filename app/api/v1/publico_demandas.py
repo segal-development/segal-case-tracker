@@ -24,6 +24,7 @@ from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkTo
 from app.models.tribunal_publico import TribunalPublico
 from app.services import app_settings, storage_service
 from app.services import demanda_estructura as de
+from app.services import pjud_busqueda_fecha as busqueda_svc
 
 logger = logging.getLogger(__name__)
 
@@ -217,21 +218,43 @@ def _prioridad_demandantes(textos: list[str] | None) -> list[str] | None:
     return list(vistos.values())
 
 
+def _progreso_vacio() -> dict:
+    return {"total": 0, "confirmadas": 0, "con_pdf": 0, "pendientes": 0}
+
+
+def _sumar_progreso(p: dict, estado: str, clave: str | None, con_pdf: bool) -> None:
+    """S32.5: ``total`` every linked causa (con_abogado included: reviewed), ``confirmadas`` the
+    confirmed sin abogado, ``con_pdf`` those with a stored PDF, ``pendientes`` what the station still
+    has to do: a candidate not marked "no disponible" and, while the S32.6 switch is on, a confirmed
+    causa without a PDF (not marked unreadable). Rows in backoff are still pending."""
+    p["total"] += 1
+    if estado == CONFIRMADA:
+        p["confirmadas"] += 1
+        p["con_pdf"] += 1 if clave else 0
+        p["pendientes"] += 1 if con_pdf and clave is None else 0
+    elif estado == POR_CONFIRMAR and clave != "":
+        p["pendientes"] += 1
+
+
 def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
-    """Per search: nuevas, sin_revisar and one count per confirmation state, in one grouped query.
+    """Per search: nuevas, sin_revisar, one count per confirmation state and the S32.5 ``progreso``,
+    in one grouped query.
 
     ``nuevas`` and ``sin_revisar`` never count ``con_abogado`` causas (S28.2).
     """
-    out = {i: {"nuevas": 0, "sin_revisar": 0, "confirmadas": 0, "por_confirmar": 0, "con_abogado": 0} for i in ids}
+    out = {i: {"nuevas": 0, "sin_revisar": 0, "confirmadas": 0, "por_confirmar": 0, "con_abogado": 0,
+               "progreso": _progreso_vacio()} for i in ids}
     if not ids:
         return out
-    for bid, creada, vista, encontrada, estado in (
+    con_pdf = busqueda_svc.pdf_automatico_activo(db)
+    for bid, creada, vista, encontrada, estado, clave in (
         db.query(
             BusquedaPublicaDemanda.busqueda_id,
             BusquedaPublica.creada_at,
             DemandaPublica.vista_at,
             DemandaPublica.encontrada_at,
             DemandaPublica.estado_confirmacion,
+            DemandaPublica.pdf_storage_key,
         )
         .join(BusquedaPublica, BusquedaPublica.id == BusquedaPublicaDemanda.busqueda_id)
         .join(DemandaPublica, DemandaPublica.id == BusquedaPublicaDemanda.demanda_id)
@@ -239,6 +262,7 @@ def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
         .all()
     ):
         c = out[bid]
+        _sumar_progreso(c["progreso"], estado, clave, con_pdf)
         if estado == CON_ABOGADO:
             c["con_abogado"] += 1
             continue
@@ -250,7 +274,7 @@ def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
     return out
 
 
-def _busqueda_dict(b: BusquedaPublica, conteos: dict) -> dict:
+def _busqueda_dict(b: BusquedaPublica, conteos: dict, activa_id: int | None) -> dict:
     return {
         "id": b.id,
         "desde": b.desde,
@@ -274,11 +298,19 @@ def _busqueda_dict(b: BusquedaPublica, conteos: dict) -> dict:
         "iniciada_at": b.iniciada_at,
         "pausa_hasta": b.pausa_hasta,
         "terminada_at": b.terminada_at,
+        # S32.5: the search the station is working now, and how far it is.
+        "activa": b.id == activa_id,
+        "progreso": conteos["progreso"],
     }
 
 
+def _activa_id(db: Session) -> int | None:
+    b = busqueda_svc.busqueda_activa(db)
+    return b.id if b is not None else None
+
+
 def _busqueda_out(db: Session, b: BusquedaPublica) -> dict:
-    return _busqueda_dict(b, _conteos_busquedas(db, [b.id])[b.id])
+    return _busqueda_dict(b, _conteos_busquedas(db, [b.id])[b.id], _activa_id(db))
 
 
 TODOS_NOMBRE = "Todos los tribunales"
@@ -293,6 +325,7 @@ def listar_busquedas(token: str, response: Response, db: Session = Depends(get_d
         return {"items": []}
     # One grouped query, independent of the number of searches.
     conteos = _conteos_busquedas(db, [b.id for b in busquedas])
+    activa_id = _activa_id(db)
     valores = {v for b in busquedas for v in (b.tribunales or []) if v != TODOS}
     nombres = (
         dict(db.query(TribunalPublico.value, TribunalPublico.nombre).filter(TribunalPublico.value.in_(valores)).all())
@@ -301,7 +334,7 @@ def listar_busquedas(token: str, response: Response, db: Session = Depends(get_d
     )
     items = []
     for b in busquedas:
-        d = _busqueda_dict(b, conteos[b.id])
+        d = _busqueda_dict(b, conteos[b.id], activa_id)
         vals = list(b.tribunales or [])
         d["tribunales_nombres"] = [TODOS_NOMBRE] if vals == [TODOS] else [nombres.get(v, v) for v in vals]
         items.append(d)
@@ -379,6 +412,33 @@ def cambiar_prioridad(
         b.prioridad_tribunales = tribunales
     if "prioridad_demandantes" in campos:
         b.prioridad_demandantes = demandantes
+    db.commit()
+    db.refresh(b)
+    return _busqueda_out(db, b)
+
+
+BUSQUEDA_TERMINADA = "La búsqueda ya está completa: no le quedan causas por confirmar ni PDF por traer."
+
+
+@router.put("/demandas/{token}/busquedas/{busqueda_id}/activa")
+def elegir_busqueda_activa(token: str, busqueda_id: int, response: Response, db: Session = Depends(get_db)):
+    """S32.3: choose the search the station works on now (it replaces any earlier choice).
+
+    Unknown id → 404 "Búsqueda no encontrada.". A finished search (listing over and nothing left to
+    confirm or, with the S32.6 switch on, to download) → 409 ``BUSQUEDA_TERMINADA``, nothing changed.
+    """
+    _no_index(response)
+    _validate_token(db, token)
+    b = db.get(BusquedaPublica, busqueda_id)
+    if b is None:
+        raise HTTPException(status_code=404, detail=BUSQUEDA_NO_ENCONTRADA, headers=_HEADERS)
+    pendientes = _conteos_busquedas(db, [b.id])[b.id]["progreso"]["pendientes"]
+    if b.estado not in ESTADOS_ACTIVOS and pendientes == 0:
+        raise HTTPException(status_code=409, detail=BUSQUEDA_TERMINADA, headers=_HEADERS)
+    db.query(BusquedaPublica).filter(
+        BusquedaPublica.id != b.id, BusquedaPublica.activa_elegida_at.isnot(None)
+    ).update({BusquedaPublica.activa_elegida_at: None}, synchronize_session=False)
+    b.activa_elegida_at = datetime.utcnow()
     db.commit()
     db.refresh(b)
     return _busqueda_out(db, b)

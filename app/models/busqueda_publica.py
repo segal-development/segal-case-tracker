@@ -44,6 +44,9 @@ class BusquedaPublica(Base):
     # on the carátula of the causas linked to this search. NULL / [] = no priority.
     prioridad_tribunales = Column(JSON, nullable=True)
     prioridad_demandantes = Column(JSON, nullable=True)
+    # S32.3: when this search was chosen as the active one through the secret link (naive UTC). At most
+    # one search keeps a value; NULL everywhere = the oldest search that still has work is the active one.
+    activa_elegida_at = Column(DateTime, nullable=True)
 
 
 class BusquedaPublicaDemanda(Base):
