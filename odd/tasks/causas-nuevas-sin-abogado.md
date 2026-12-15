@@ -158,7 +158,16 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - S31.4 `URL PDF` is the stored-PDF link (S27). It is empty when no PDF is stored. `MONTO` holds only digits as text, and is `0` when unknown.
   - S31.5 The screen filters (#517) and the RUT switch (`demandas_publicas_rut_en_excel`) keep applying. With the switch off, the RUT columns are present but empty.
 
+- S32 — One search at a time, complete (Marcelo chose option A, 15/12).
+  - S32.1 The station works on ONE search at a time: the "active search". For every causa of that search, it runs the confirmation, and then the PDF plus extractor when the causa is confirmed sin abogado. Only then does it move to the next search. Causas of other searches are neither confirmed nor downloaded while the active search has work left. Tracking keeps priority over everything (S30.3), as do manual "Traer PDF" requests (S29) from any search.
+  - S32.2 Inside the active search, each causa is completed in one pass: confirm, and if sin abogado, PDF and extractor right after. Rows are not left waiting for a second queue. S28 priorities (tribunales/demandantes) and then the newest `fecha_ingreso` decide the order inside the search.
+  - S32.3 The active search is chosen in this order: (a) one explicitly chosen through the secret link (new endpoint `PUT /{token}/busquedas/{id}/activa`); otherwise (b) the oldest search that still has work. "Has work" means it has rows por_confirmar, or rows confirmada_sin_abogado with no PDF that are not in backoff. Listing (the tribunal search phase) of new searches is not affected.
+  - S32.4 A causa whose confirmation fails is backed off with the same schedule as S30.4. It never blocks its search or the queue (fixes verifier A1 on PR #519).
+  - S32.5 The search list and detail expose `activa: true/false` and a per-search progress: total, confirmadas, con PDF and pendientes.
+
 ## Tasks
+
+- [ ] **T32** — S32.1–S32.5 backend: single active search worked end to end (confirm then PDF per causa), selection endpoint, confirmation backoff, progress fields, tests.
 
 - [x] **T31** — S31.1–S31.5 backend: export in the extractor's 7-column format, tests.
 
@@ -400,3 +409,4 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **Helpers:** `demanda_estructura.fila_listado`, `separar_rut`, `HOJA_LISTADO` and `COLUMNAS_LISTADO`. `partes_para_excel` stays, used only by its own service tests.
   - **Changed tests:** the API export tests and `test_pjud_busqueda_rapida::test_export_and_viewer_work_with_rows_without_a_stored_pdf` now assert the S31 keys. The filter and con_abogado assertions are kept; rows are matched by name or by URL, since the export has no ROL column.
   - **Deploy order:** the front (`DescargarExcelBtn.tsx`) must read `hoja`/`columnas`/`items` and must ship before the backend. Today it maps the old keys into the S24 headers and the sheet "Causas", so a backend-first deploy downloads a mostly empty Excel. Its tests pin the old columns: `DemandasPublicas.progreso.test.tsx`, `DemandasPublicas.confirmacion.test.tsx`.
+- L37 (15/12, Carlos): "marcelo favor revisar la ultima descarga del pjud, como el loly, que hacemos??" Measured: search #7 (October 2025, created 14/12 21:00) is fully listed but all 4,627 rows are por_confirmar, so the Excel has no RUT, URL or monto. Queue: #5 with 3,862 pending, #6 with 1,862 pending and 2,236 confirmed but 1 PDF, #7 with 4,627 pending; about 10,350 at about 58/h. The S30 PDF queue never starts while anything is pending. Marcelo chose A: one search at a time, complete.
