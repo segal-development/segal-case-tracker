@@ -7,7 +7,7 @@ found; deliberately NO FK to ``cases`` (and none to the other tables, so merges 
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Column, Date, DateTime, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Column, Date, DateTime, Integer, String, Text, UniqueConstraint
 
 from app.core.database import Base
 
@@ -47,6 +47,15 @@ class BusquedaPublica(Base):
     # S32.3: when this search was chosen as the active one through the secret link (naive UTC). At most
     # one search keeps a value; NULL everywhere = the oldest search that still has work is the active one.
     activa_elegida_at = Column(DateTime, nullable=True)
+    # S33.4: the ZIP of this search's stored PDFs + listado.xlsx, built in the background on the API side.
+    # ``zip_estado``: NULL (never asked) | "preparando" | "lista" | "error". ``zip_generado_at`` (naive UTC):
+    # when the build started while "preparando", when it ended otherwise. ``zip_bytes`` / ``zip_pdfs``: size
+    # and PDF count of the ready ZIP. ``zip_storage_key``: its private storage key (never exposed).
+    zip_estado = Column(String(16), nullable=True)
+    zip_generado_at = Column(DateTime, nullable=True)
+    zip_bytes = Column(BigInteger, nullable=True)
+    zip_pdfs = Column(Integer, nullable=True)
+    zip_storage_key = Column(Text, nullable=True)
 
 
 class BusquedaPublicaDemanda(Base):

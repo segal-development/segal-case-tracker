@@ -76,7 +76,8 @@ def test_create_returns_201_with_the_busqueda_object(client, db, link, catalogo)
     assert set(body) == {"id", "desde", "hasta", "tribunales", "estado", "tribunales_total",
                          "tribunales_revisados", "tribunales_fallidos", "encontradas", "guardadas", "nuevas", "sin_revisar", "creada_at", "iniciada_at", "pausa_hasta", "terminada_at",
                          "confirmadas", "por_confirmar", "con_abogado", "prioridad_tribunales", "prioridad_demandantes",
-                         "activa", "progreso"}  # S32.5
+                         "activa", "progreso",  # S32.5
+                         "zip_estado", "zip_generado_at", "zip_bytes", "zip_pdfs"}  # S33.4
     assert (body["activa"], body["progreso"]) == (False, {"total": 0, "confirmadas": 0, "con_pdf": 0, "pendientes": 0})
     assert body["desde"] == "2026-11-01" and body["hasta"] == "2026-11-20"
     assert body["tribunales"] == ["259", "260"]
@@ -318,30 +319,30 @@ def test_detail_of_a_con_abogado_causa_is_404(client, db, link):
 
 
 def test_export_never_con_abogado_and_filters(client, db, link):
-    """S31.1 drops the Estado column (S28.4); con_abogado stays out and the filter still applies.
-
-    The export has no ROL column, so rows are told apart by the names: only a ``por_confirmar``
-    candidate takes its names from the carátula ("A / B"); the confirmed row has no litigantes.
-    """
+    """S33.1/S33.2 (was S31.1): every C causa of the search is exported, con_abogado included (its PDF is
+    in the ZIP too); the ``estado_confirmacion`` filter still narrows it. Rows are told apart by ROL.
+    The test name is kept for history; "never con_abogado" no longer holds for the export."""
     b = _b3(db)
 
-    def nombres(**extra):
+    def roles(**extra):
         r = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id, **extra})
-        return sorted(i["NOMBRE DEMANDADO"] for i in r.json()["items"])
+        return sorted(i["ROL"] for i in r.json()["items"])
 
-    assert nombres() == ["", "B", "B"]  # 4 linked, the con_abogado one is never exported
-    assert nombres(estado_confirmacion="por_confirmar") == ["B", "B"]
-    assert nombres(estado_confirmacion="confirmadas") == [""]
+    assert roles() == ["C-1-2026", "C-2-2026", "C-3-2026", "C-4-2026"]
+    assert roles(estado_confirmacion="por_confirmar") == ["C-2-2026", "C-3-2026"]
+    assert roles(estado_confirmacion="confirmadas") == ["C-1-2026"]
 
 
-def test_export_of_a_candidate_takes_the_party_names_from_the_caratula(client, db, link):
+def test_export_of_a_candidate_carries_its_listing_caratula(client, db, link):
+    """Was ``..._takes_the_party_names_from_the_caratula`` (S31 name columns): S33.2 exports the carátula
+    itself, as PJUD listed it, and no RUT."""
     b = BusquedaPublica(desde=date(2026, 11, 1), hasta=date(2026, 11, 2), tribunales=["259"], estado="lista")
     db.add(b)
     db.commit()
     _estado_dem(db, b, "C-1-2026", "por_confirmar", caratulado="BANCO EJEMPLO S.A./PERSONA INVENTADA")
     item = client.get(f"{BASE}{TOKEN}/export", params={"busqueda_id": b.id}).json()["items"][0]
-    assert (item["NOMBRE DEMANDANTE"], item["NOMBRE DEMANDADO"]) == ("BANCO EJEMPLO S.A.", "PERSONA INVENTADA")
-    assert (item["RUT DEMANDANTE"], item["RUT DEMANDADO"], item["DV DEMANDADO"]) == ("", "", "")
+    assert item["CARATULADO"] == "BANCO EJEMPLO S.A./PERSONA INVENTADA"
+    assert list(item) == ["ROL", "FECHA", "CARATULADO", "TRIBUNAL"]
 
 
 def test_create_accepts_priorities_cleaned(client, db, link, catalogo):

@@ -11,10 +11,11 @@ from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.deps import get_db
 from app.config import settings
@@ -22,8 +23,9 @@ from app.models.busqueda_publica import ESTADOS_ACTIVOS, TODOS, BusquedaPublica,
 from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica, pdf_estado
 from app.models.public_link_token import PURPOSE_DEMANDAS_PUBLICAS, PublicLinkToken
 from app.models.tribunal_publico import TribunalPublico
-from app.services import app_settings, storage_service
 from app.services import demanda_estructura as de
+from app.services import demandas_zip as dz
+from app.services import storage_service
 from app.services import pjud_busqueda_fecha as busqueda_svc
 
 logger = logging.getLogger(__name__)
@@ -223,23 +225,23 @@ def _progreso_vacio() -> dict:
 
 
 def _sumar_progreso(p: dict, estado: str, clave: str | None, sin_marca: bool, con_pdf: bool) -> None:
-    """S32.5: ``total`` every linked causa (con_abogado included: reviewed), ``confirmadas`` the
-    confirmed sin abogado, ``con_pdf`` those with a stored PDF, ``pendientes`` what the station still
-    has to do: a candidate and, while the S32.6 switch is on, a confirmed causa without a PDF. A marked
-    row (``sin_marca`` false: PDF "" or ``partes_rut`` []) is never retried, so never pending (B1).
-    Rows in backoff are still pending."""
+    """S32.5/S33: ``total`` every linked C causa (con_abogado included: reviewed), ``confirmadas`` the
+    confirmed sin abogado, ``con_pdf`` those with a stored PDF (with or without a lawyer, S33.3),
+    ``pendientes`` what the station still has to do: a candidate and, while the S32.6 switch is on, a
+    reviewed causa without a PDF. A marked row (``sin_marca`` false: PDF "" or ``partes_rut`` []) is never
+    retried, so never pending (B1). Rows in backoff are still pending."""
     p["total"] += 1
-    if estado == CONFIRMADA:
-        p["confirmadas"] += 1
-        p["con_pdf"] += 1 if clave else 0
+    p["confirmadas"] += 1 if estado == CONFIRMADA else 0
+    p["con_pdf"] += 1 if clave else 0
+    if estado == POR_CONFIRMAR:
+        p["pendientes"] += 1 if sin_marca else 0
+    else:
         p["pendientes"] += 1 if con_pdf and clave is None and sin_marca else 0
-    elif estado == POR_CONFIRMAR and sin_marca:
-        p["pendientes"] += 1
 
 
 def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
     """Per search: nuevas, sin_revisar, one count per confirmation state and the S32.5 ``progreso``,
-    in one grouped query.
+    in one grouped query. Only C causas count (S33.1).
 
     ``nuevas`` and ``sin_revisar`` never count ``con_abogado`` causas (S28.2).
     """
@@ -260,7 +262,7 @@ def _conteos_busquedas(db: Session, ids: list[int]) -> dict[int, dict]:
         )
         .join(BusquedaPublica, BusquedaPublica.id == BusquedaPublicaDemanda.busqueda_id)
         .join(DemandaPublica, DemandaPublica.id == BusquedaPublicaDemanda.demanda_id)
-        .filter(BusquedaPublicaDemanda.busqueda_id.in_(ids))
+        .filter(BusquedaPublicaDemanda.busqueda_id.in_(ids), busqueda_svc.rol_c_sql())
         .all()
     ):
         c = out[bid]
@@ -303,6 +305,11 @@ def _busqueda_dict(b: BusquedaPublica, conteos: dict, activa_id: int | None) -> 
         # S32.5: the search the station is working now, and how far it is.
         "activa": b.id == activa_id,
         "progreso": conteos["progreso"],
+        # S33.4: the search's ZIP (null until asked). The storage key is never exposed.
+        "zip_estado": b.zip_estado,
+        "zip_generado_at": b.zip_generado_at,
+        "zip_bytes": b.zip_bytes,
+        "zip_pdfs": b.zip_pdfs,
     }
 
 
@@ -446,6 +453,59 @@ def elegir_busqueda_activa(token: str, busqueda_id: int, response: Response, db:
     return _busqueda_out(db, b)
 
 
+def _busqueda_o_404(db: Session, busqueda_id: int) -> BusquedaPublica:
+    b = db.get(BusquedaPublica, busqueda_id)
+    if b is None:
+        raise HTTPException(status_code=404, detail=BUSQUEDA_NO_ENCONTRADA, headers=_HEADERS)
+    return b
+
+
+@router.post("/demandas/{token}/busquedas/{busqueda_id}/zip", status_code=202)
+def pedir_zip(
+    token: str, busqueda_id: int, response: Response, tareas: BackgroundTasks, db: Session = Depends(get_db)
+):
+    """S33.4: build the search's ZIP in the background (API side, never the station). 202 with the
+    busqueda object (``zip_estado`` "preparando"); 409 while a build is running; building again
+    replaces the old ZIP."""
+    _no_index(response)
+    _validate_token(db, token)
+    _busqueda_o_404(db, busqueda_id)
+    if not dz.reservar_zip(db, busqueda_id):
+        raise HTTPException(status_code=409, detail=dz.ZIP_EN_PREPARACION, headers=_HEADERS)
+    tareas.add_task(dz.construir_zip_en_segundo_plano, sessionmaker(bind=db.get_bind()), busqueda_id)
+    b = _busqueda_o_404(db, busqueda_id)
+    db.refresh(b)
+    return _busqueda_out(db, b)
+
+
+@router.get("/demandas/{token}/busquedas/{busqueda_id}/zip")
+def descargar_zip(token: str, busqueda_id: int, db: Session = Depends(get_db)):
+    """S33.4: the ready ZIP, only through the secret link. While preparing or after a failed build →
+    409; never asked, or the stored object is gone (90-day rule) → 404, each with a Spanish message."""
+    _validate_token(db, token)
+    b = _busqueda_o_404(db, busqueda_id)
+    if b.zip_estado == dz.ZIP_PREPARANDO:
+        raise HTTPException(status_code=409, detail=dz.ZIP_EN_PREPARACION, headers=_HEADERS)
+    if b.zip_estado == dz.ZIP_ERROR:
+        raise HTTPException(status_code=409, detail=dz.ZIP_FALLIDO, headers=_HEADERS)
+    clave = b.zip_storage_key
+    if b.zip_estado != dz.ZIP_LISTA or clave != dz.zip_storage_key(b.id):
+        raise HTTPException(status_code=404, detail=dz.ZIP_NO_PREPARADO, headers=_HEADERS)
+    try:
+        flujo = dz.abrir_zip(storage_service.get_storage_backend(), clave)
+    except Exception as exc:
+        logger.warning("Publico demandas: stored ZIP not available (busqueda %s, %s)", b.id, type(exc).__name__)
+        raise HTTPException(status_code=404, detail=dz.ZIP_NO_PREPARADO, headers=_HEADERS) from None
+
+    def _trozos():
+        with flujo:
+            while trozo := flujo.read(1024 * 1024):
+                yield trozo
+
+    headers = {**_PDF_HEADERS, "Content-Disposition": f'attachment; filename="busqueda-{b.id}.zip"'}
+    return StreamingResponse(_trozos(), media_type=dz.CONTENT_TYPE, headers=headers)
+
+
 @router.get("/demandas/{token}/busquedas/actual")
 def busqueda_actual(token: str, response: Response, db: Session = Depends(get_db)):
     _no_index(response)
@@ -454,10 +514,20 @@ def busqueda_actual(token: str, response: Response, db: Session = Depends(get_db
     return _busqueda_out(db, b) if b is not None else None
 
 
+def _del_listado(query, estado_confirmacion: str | None):
+    """S33.1/S33.2: every C causa of the search, with or without a lawyer (its PDF is in the ZIP too);
+    the screen's ``estado_confirmacion`` filter still narrows it to one state."""
+    query = query.filter(busqueda_svc.rol_c_sql())
+    if estado_confirmacion == "confirmadas":
+        query = query.filter(DemandaPublica.estado_confirmacion == CONFIRMADA)
+    elif estado_confirmacion == "por_confirmar":
+        query = query.filter(DemandaPublica.estado_confirmacion == POR_CONFIRMAR)
+    return query
+
+
 @router.get("/demandas/{token}/export")
 def exportar_demandas(
     token: str,
-    request: Request,
     response: Response,
     busqueda_id: int = Query(...),
     estado_confirmacion: EstadoConfirmacion | None = Query(None),
@@ -469,13 +539,10 @@ def exportar_demandas(
 ):
     _no_index(response)
     _validate_token(db, token)
-    if db.query(BusquedaPublica.id).filter(BusquedaPublica.id == busqueda_id).first() is None:
-        raise HTTPException(status_code=404, detail=BUSQUEDA_NO_ENCONTRADA, headers=_HEADERS)
-    con_rut = app_settings.get_int(db, app_settings.KEY_DEMANDAS_RUT_EN_EXCEL, 0) == 1
-    base = (settings.PUBLICO_API_BASE_URL or str(request.base_url)).rstrip("/")
+    _busqueda_o_404(db, busqueda_id)
     # L31: the Excel downloads exactly what the screen shows (same filters as the list).
     query = _filtrar_pantalla(
-        _visibles(db.query(DemandaPublica), estado_confirmacion)
+        _del_listado(db.query(DemandaPublica), estado_confirmacion)
         .join(BusquedaPublicaDemanda, BusquedaPublicaDemanda.demanda_id == DemandaPublica.id)
         .filter(BusquedaPublicaDemanda.busqueda_id == busqueda_id),
         desde, hasta, q,
@@ -484,29 +551,15 @@ def exportar_demandas(
         query = query.filter(DemandaPublica.vista_at.is_(None))
     elif estado == "vistas":
         query = query.filter(DemandaPublica.vista_at.isnot(None))
-    rows = query.order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.rol).all()
-    # S31: the extractor's "Listado" sheet, exactly these 7 text columns, one row per causa.
+    rows = query.with_entities(
+        DemandaPublica.rol, DemandaPublica.fecha_ingreso, DemandaPublica.caratulado, DemandaPublica.tribunal
+    ).order_by(DemandaPublica.fecha_ingreso.desc(), DemandaPublica.rol).all()
+    # S33.2 (supersedes S31): sheet "Listado", exactly ROL, FECHA, CARATULADO, TRIBUNAL, every cell text.
     return {
         "hoja": de.HOJA_LISTADO,
         "columnas": list(de.COLUMNAS_LISTADO),
-        "items": [
-            de.fila_listado(
-                # S28.1: a candidate not confirmed yet has no litigantes: names from its carátula.
-                d.litigantes or _desde_caratula(d),
-                d.partes_rut,
-                con_rut=con_rut,
-                # S27.2: the link only when the PDF is stored.
-                url_pdf=f"{base}/api/v1/publico/demandas/{token}/pdf/{d.id}" if d.pdf_storage_key else None,
-                monto=d.monto,
-            )
-            for d in rows
-        ],
+        "items": [de.fila_listado(d.rol, d.fecha_ingreso, d.caratulado, d.tribunal) for d in rows],
     }
-
-
-def _desde_caratula(d: DemandaPublica) -> list[dict]:
-    """Names of a candidate not confirmed yet come from its carátula (never for confirmed rows)."""
-    return de.litigantes_desde_caratula(d.caratulado) if d.estado_confirmacion == POR_CONFIRMAR else []
 
 
 _PDF_HEADERS = {**_HEADERS, "Referrer-Policy": "no-referrer"}

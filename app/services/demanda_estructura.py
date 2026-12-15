@@ -194,11 +194,23 @@ def litigantes_desde_caratula(caratulado) -> list[dict]:
     ]
 
 
-# --- S31 Excel in the extractor's "Listado" format ------------------------------------------------
+# --- S33.2 Excel "Listado": ROL, FECHA, CARATULADO, TRIBUNAL (supersedes S31's 7 columns) -----------
 HOJA_LISTADO = "Listado"
-COLUMNAS_LISTADO = (
-    "RUT DEMANDADO", "DV DEMANDADO", "NOMBRE DEMANDADO", "RUT DEMANDANTE", "NOMBRE DEMANDANTE", "URL PDF", "MONTO",
-)
+COLUMNAS_LISTADO = ("ROL", "FECHA", "CARATULADO", "TRIBUNAL")
+
+
+def fila_listado(rol, fecha, caratulado, tribunal) -> dict[str, str]:
+    """S33.2: one text row per C causa. ``FECHA`` is dd/mm/yyyy (empty when unknown). No personal column."""
+    valores = (
+        str(rol or "").strip(),
+        fecha.strftime("%d/%m/%Y") if fecha is not None else "",
+        str(caratulado or "").strip(),
+        str(tribunal or "").strip(),
+    )
+    return dict(zip(COLUMNAS_LISTADO, valores, strict=True))
+
+
+# --- S31 RUT helpers (kept for the S24.1 party columns) -------------------------------------------
 _RUT_RE = re.compile(r"^(\d{1,8})-?([\dK])$")
 
 
@@ -206,31 +218,6 @@ def separar_rut(rut) -> tuple[str, str]:
     """S31.2: "12.345.678-k" → ("12345678", "K"). Anything that is not a RUT → ("", ""), never guessed."""
     m = _RUT_RE.match(re.sub(r"[.\s]", "", str(rut or "")).upper())
     return (m.group(1), m.group(2)) if m else ("", "")
-
-
-def _primera(items, codigo: str) -> dict:
-    partes = _por_codigo(items, codigo)
-    return partes[0] if partes else {}
-
-
-def fila_listado(litigantes_json, partes_rut, *, con_rut: bool, url_pdf: str | None, monto) -> dict[str, str]:
-    """S31: one text row per causa from its first demandado and first demandante.
-
-    Names come from the litigantes; RUTs from the stored parties, only when ``con_rut`` (S31.5).
-    ``MONTO`` is digits only, ``"0"`` when unknown (S31.4). An unknown party leaves its cells empty.
-    """
-    rut_ddo, dv_ddo = separar_rut(_primera(partes_rut, "DDO").get("rut")) if con_rut else ("", "")
-    rut_dte = "".join(separar_rut(_primera(partes_rut, "DTE").get("rut"))) if con_rut else ""
-    valores = (
-        rut_ddo,
-        dv_ddo,
-        _nombre(_primera(litigantes_json, "DDO").get("nombre")),
-        rut_dte,
-        _nombre(_primera(litigantes_json, "DTE").get("nombre")),
-        url_pdf or "",
-        re.sub(r"\D", "", str(monto or "")) or "0",
-    )
-    return dict(zip(COLUMNAS_LISTADO, valores, strict=True))
 
 
 def partes_para_excel(litigantes_json, partes_rut, *, con_rut: bool) -> dict:

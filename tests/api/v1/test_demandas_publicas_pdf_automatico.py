@@ -1,4 +1,9 @@
-"""S30.5: the export's URL PDF is filled as soon as the automatic queue stores the PDF; empty otherwise."""
+"""S30.5: the PDF link works as soon as the automatic queue stores the PDF; no link otherwise.
+
+S33.2 removes ``URL PDF`` / ``MONTO`` from the export (the PDFs travel in the S33.4 ZIP), so these tests
+now check the stored-PDF link through ``pdf_estado`` (list) and ``/pdf/{id}``, and that the export row stays
+the four S33.2 columns.
+"""
 import hashlib
 from datetime import date, datetime
 
@@ -47,8 +52,10 @@ def _confirmadas(db, *filas):
 
 
 def _export(client, b):
-    """S31: the export has no ROL column; rows are matched by their PDF link (the demanda id)."""
     return client.get(f"{BASE}{TOKEN}/export?busqueda_id={b.id}").json()["items"]
+
+
+COLUMNAS = ["ROL", "FECHA", "CARATULADO", "TRIBUNAL"]
 
 
 def _pdf_estado(client, d):
@@ -59,18 +66,17 @@ def _pdf_estado(client, d):
 @pytest.mark.asyncio
 async def test_the_link_appears_once_the_automatic_queue_stores_the_pdf_and_stays_empty_otherwise(client, db):
     b, filas = _confirmadas(db, ("C-1001-2026", D26), ("C-1002-2026", D25))
-    antes = _export(client, b)
-    assert [(i["URL PDF"], i["MONTO"]) for i in antes] == [("", "0"), ("", "0")]
+    d1, d2 = filas["C-1001-2026"], filas["C-1002-2026"]
+    assert (_pdf_estado(client, d1), _pdf_estado(client, d2)) == (None, None)
     await svc.descargar_pdfs_automaticos(db, Registro(fail_modal=("C-1001-2026",)), hoy=HOY, ahora=AHORA)
     items = _export(client, b)
-    d1, d2 = filas["C-1001-2026"], filas["C-1002-2026"]
-    con_url = [i for i in items if i["URL PDF"]]
-    assert len(items) == 2 and len(con_url) == 1
-    assert con_url[0]["URL PDF"].endswith(f"/api/v1/publico/demandas/{TOKEN}/pdf/{d2.id}")
-    assert con_url[0]["MONTO"] == "2000000"
+    assert sorted(i["ROL"] for i in items) == ["C-1001-2026", "C-1002-2026"]
+    assert all(list(i) == COLUMNAS for i in items)  # no URL PDF nor MONTO in the S33.2 sheet
     assert _pdf_estado(client, d2) == "disponible"
     assert _pdf_estado(client, d1) is None  # backed off: no link either
-    assert [(i["URL PDF"], i["MONTO"]) for i in items if not i["URL PDF"]] == [("", "0")]
+    assert client.get(f"{BASE}{TOKEN}/pdf/{d1.id}").status_code == 404
+    db.expire_all()
+    assert db.get(DemandaPublica, d2.id).monto == 2000000  # the extractor still runs
     r = client.get(f"{BASE}{TOKEN}/pdf/{d2.id}")
     assert r.status_code == 200 and r.content == b"%PDF-1.4 demanda"
 
@@ -80,5 +86,6 @@ def test_preserve_a_confirmed_row_without_a_stored_pdf_has_no_link(client, db):
     filas["C-1002-2026"].pjud_doc_token = "FAKE.JWT.DEMANDA-2"  # noqa: S105 — a PJUD token alone is no link
     db.commit()
     [item] = _export(client, b)
-    assert (item["URL PDF"], item["MONTO"]) == ("", "0")
+    assert list(item) == COLUMNAS
     assert _pdf_estado(client, filas["C-1002-2026"]) is None
+    assert client.get(f"{BASE}{TOKEN}/pdf/{filas['C-1002-2026'].id}").status_code == 404

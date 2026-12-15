@@ -96,9 +96,14 @@ def parse_resultados(html: str) -> list[FilaResultado]:
     return out
 
 
+def es_rol_c(rol: str | None) -> bool:
+    """S33.1: the ROL starts with an uppercase "C-" once trimmed ("c-", "E-", "V-", "C1" are not C)."""
+    return str(rol or "").strip().startswith("C-")
+
+
 def solo_civiles(rows: list[FilaResultado]) -> list[FilaResultado]:
-    """Only ROLs starting with "C-" (S3)."""
-    return [r for r in rows if r.rol.upper().startswith("C-")]
+    """Only ROLs starting with "C-" (S3, S33.1)."""
+    return [r for r in rows if es_rol_c(r.rol)]
 
 
 def parse_litigantes(html: str) -> list[Litigante]:

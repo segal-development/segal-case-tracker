@@ -1023,8 +1023,9 @@ async def test_preserve_the_pjud_pause_and_the_hourly_ledger_hold_the_active_sea
 
 @pytest.mark.asyncio
 async def test_run_completes_one_search_then_the_next_then_the_loose_causas(db, monkeypatch):
-    """S32.1/S32.2 end to end: search A (older) is fully confirmed, then its PDFs are read; then search
-    B the same way; a causa linked to no search is served afterwards by the S28 queue."""
+    """S32.1/S33.3 end to end: each causa of search A (older) is opened once and its PDF read in the same
+    pass; then search B the same way; a causa linked to no search is served afterwards by the S28 queue.
+    The trace was the S32.2 two-phase one (modal, modal, PDF) and is now the S33.3 one (modal, PDF)."""
     from app.models.busqueda_publica import BusquedaPublicaDemanda
     from app.models.demanda_publica import CON_ABOGADO, CONFIRMADA, POR_CONFIRMAR, DemandaPublica
     from app.services import pjud_busqueda_fecha as svc
@@ -1070,8 +1071,8 @@ async def test_run_completes_one_search_then_the_next_then_the_loose_causas(db, 
          patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", lambda page: drv):
         stats = await ss._run_publico_busqueda(db)
     pasos = [e for e in drv.eventos if not e.startswith("buscar:")]
-    assert pasos == ["modal:C-1002-2026", "modal:C-1002-2026", "pdf:FAKE.JWT.DEMANDA-2",
-                     "modal:C-1003-2026", "modal:C-1003-2026", "pdf:FAKE.JWT.DEMANDA-3",
+    assert pasos == ["modal:C-1002-2026", "pdf:FAKE.JWT.DEMANDA-2",
+                     "modal:C-1003-2026", "pdf:FAKE.JWT.DEMANDA-3",
                      "modal:C-1004-2026"]
     assert stats["busqueda_activa"]["busquedas"] == [a.id, b.id] and stats["busqueda_activa"]["pdfs"] == 2
     db.expire_all()

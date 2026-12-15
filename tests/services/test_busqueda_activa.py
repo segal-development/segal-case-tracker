@@ -1,8 +1,9 @@
 """S32: one search at a time, complete.
 
 S32.1 the station works ONE search (the active one) until it has no work left, then the next one.
-S32.2 (rewritten 15/12) inside it, first EVERY causa is confirmed (modal: RUTs + sin-abogado result);
-only once no por_confirmar row is left, PDF + extractor for its confirmed rows; then the next search.
+S32.2 is superseded by S33.3 (T33a): each causa is opened ONCE, its abogado result stored and its PDF read
+right away with that modal's token (1 modal + 1 PDF), with or without a lawyer; the event traces below
+were updated from the two-phase trace (modal, modal, PDF) to the one-pass trace (modal, PDF).
 S28.3 priorities, then the newest fecha de ingreso, decide the order inside each phase.
 S32.3 active = the one chosen through the link, else the oldest search that still has work.
 S32.4 a causa whose confirmation fails backs off (S30.4 schedule) and never blocks its search.
@@ -110,7 +111,8 @@ async def test_only_the_active_search_is_worked_and_it_resumes_next_hour(db, mon
     drv = Registro()
     r = await _activa(db, drv)
     assert r.get("tope_hora") is True
-    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026"]
+    # S33.3: the PDF after a paid modal never blocks, so the pass is not split
+    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", f"pdf:{DOC_2}"]
     assert _dem(db, "C-1001-2026").estado_confirmacion == POR_CONFIRMAR  # other search untouched
     assert _dem(db, "C-1003-2026").estado_confirmacion == POR_CONFIRMAR
     assert _activa_id(db) == a.id
@@ -133,7 +135,7 @@ async def test_the_oldest_search_with_work_is_the_default(db):
     assert _activa_id(db) == vieja.id
     drv = Registro()
     await _activa(db, drv)
-    assert _modales(drv) == ["modal:C-1002-2026", "modal:C-1002-2026", "modal:C-1001-2026"]
+    assert _modales(drv) == ["modal:C-1002-2026", "modal:C-1001-2026"]  # S33.3: one modal per causa
 
 
 @pytest.mark.asyncio
@@ -146,7 +148,7 @@ async def test_the_explicit_choice_wins_over_the_oldest(db):
     assert _activa_id(db) == elegida.id
     drv = Registro()
     await _activa(db, drv)
-    assert _modales(drv) == ["modal:C-1001-2026", "modal:C-1002-2026", "modal:C-1002-2026"]
+    assert _modales(drv) == ["modal:C-1001-2026", "modal:C-1002-2026"]  # S33.3: one modal per causa
 
 
 @pytest.mark.asyncio
@@ -161,15 +163,17 @@ async def test_when_the_active_search_is_done_the_next_one_starts(db):
     assert _activa_id(db) == a.id
     drv = Registro()
     r = await _activa(db, drv)
-    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", "modal:C-1002-2026", f"pdf:{DOC_2}",
-                           "modal:C-1003-2026", "modal:C-1003-2026", f"pdf:{DOC_3}"]
+    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", f"pdf:{DOC_2}",
+                           "modal:C-1003-2026", f"pdf:{DOC_3}"]
     assert r["busquedas"] == [a.id, b.id]
     assert _activa_id(db) is None
 
 
-# --- S32.2 confirm every causa first, then the PDFs ----------------------------------------------
+# --- S33.3 one queue, one pass per causa (was S32.2: confirm every causa first, then the PDFs) -----
 @pytest.mark.asyncio
-async def test_no_pdf_while_por_confirmar_rows_remain_in_the_active_search(db, monkeypatch):
+async def test_candidates_and_missing_pdfs_share_one_queue(db, monkeypatch):
+    """Was ``test_no_pdf_while_por_confirmar_rows_remain_in_the_active_search`` (S32.2 phases). S33.3: a
+    confirmed causa lacking its PDF and a candidate are worked in one queue, newest fecha then id."""
     monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 2)
     _catalogo(db)
     a = _busqueda(db)
@@ -177,21 +181,22 @@ async def test_no_pdf_while_por_confirmar_rows_remain_in_the_active_search(db, m
     _fila(db, "C-1002-2026", a)  # still to confirm
     drv = Registro()
     await _activa(db, drv)
-    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026"]  # the confirmation goes first
-    assert _dem(db, "C-1002-2026").estado_confirmacion == CONFIRMADA
-    assert _dem(db, "C-1003-2026").pdf_storage_key is None
+    assert drv.eventos == ["buscar:259:25-25", "modal:C-1003-2026", f"pdf:{DOC_3}"]
+    assert _dem(db, "C-1003-2026").pdf_storage_key is not None
+    assert _dem(db, "C-1002-2026").estado_confirmacion == POR_CONFIRMAR  # next hour
 
 
 @pytest.mark.asyncio
-async def test_pdfs_run_after_the_search_is_fully_confirmed(db):
+async def test_each_causa_is_confirmed_and_its_pdf_read_in_one_pass(db):
+    """Was ``test_pdfs_run_after_the_search_is_fully_confirmed`` (S32.2 phases)."""
     _catalogo(db)
     a = _busqueda(db)
     _fila(db, "C-1002-2026", a)
     _fila(db, "C-1003-2026", a)
     drv = Registro()
     r = await _activa(db, drv)
-    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", "modal:C-1003-2026",
-                           "modal:C-1002-2026", f"pdf:{DOC_2}", "modal:C-1003-2026", f"pdf:{DOC_3}"]
+    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", f"pdf:{DOC_2}",
+                           "modal:C-1003-2026", f"pdf:{DOC_3}"]
     for rol in ("C-1002-2026", "C-1003-2026"):
         d = _dem(db, rol)
         assert d.estado_confirmacion == CONFIRMADA
@@ -245,19 +250,21 @@ async def test_manual_requests_still_work_with_the_switch_at_zero(db):
 
 
 @pytest.mark.asyncio
-async def test_a_con_abogado_causa_gets_no_pdf(db):
+async def test_a_con_abogado_causa_gets_its_pdf_but_no_text(db):
+    """Was ``test_a_con_abogado_causa_gets_no_pdf``: S33.3 reads the PDF of EVERY C causa. L27 still
+    holds for the rest: a con_abogado causa keeps no RUTs, text nor monto."""
     _catalogo(db)
     a = _busqueda(db)
     _fila(db, "C-1001-2026", a)  # its modal shows a defendant lawyer
     _fila(db, "C-1002-2026", a)
     drv = Registro()
     r = await _activa(db, drv)
-    assert drv.eventos == ["buscar:259:25-26", "modal:C-1001-2026", "modal:C-1002-2026",
+    assert drv.eventos == ["buscar:259:25-26", "modal:C-1001-2026", f"pdf:{DOC_1}",
                            "modal:C-1002-2026", f"pdf:{DOC_2}"]
     d1 = _dem(db, "C-1001-2026")
-    assert d1.estado_confirmacion == CON_ABOGADO and d1.texto_demanda is None
-    assert _clave(d1) not in almacen().objetos
-    assert r["con_abogado"] == 1 and r["pdfs"] == 1
+    assert d1.estado_confirmacion == CON_ABOGADO and d1.texto_demanda is None and not d1.partes_rut
+    assert almacen().objetos[_clave(d1)] == PDF
+    assert r["con_abogado"] == 1 and r["pdfs"] == 2
 
 
 # --- S29 above S32 ---------------------------------------------------------------------------------
@@ -272,7 +279,7 @@ async def test_a_manual_request_of_another_search_jumps_ahead(db):
     assert _activa_id(db) == a.id
     drv = Registro()
     await _activa(db, drv)
-    assert _modales(drv) == ["modal:C-1003-2026", "modal:C-1002-2026", "modal:C-1002-2026", "modal:C-1001-2026"]
+    assert _modales(drv) == ["modal:C-1003-2026", "modal:C-1002-2026", "modal:C-1001-2026"]  # S33.3
     assert drv.eventos.index(f"pdf:{DOC_3}") == drv.eventos.index("modal:C-1003-2026") + 1
     d3 = _dem(db, "C-1003-2026")
     assert (d3.pdf_storage_key, d3.pdf_solicitado_at) == (_clave(d3), None)
@@ -289,8 +296,8 @@ async def test_a_failing_causa_backs_off_and_the_next_one_proceeds(db):
     _fila(db, "C-1001-2026", b)
     drv = Registro(fail_modal=("C-1002-2026",))
     r = await _activa(db, drv)
-    # C-1002 backs off; C-1003 is confirmed, then its PDF read; then search B
-    assert _modales(drv) == ["modal:C-1002-2026", "modal:C-1003-2026", "modal:C-1003-2026", "modal:C-1001-2026"]
+    # C-1002 backs off; C-1003 is confirmed and its PDF read in the same pass (S33.3); then search B
+    assert _modales(drv) == ["modal:C-1002-2026", "modal:C-1003-2026", "modal:C-1001-2026"]
     d2 = _dem(db, "C-1002-2026")
     assert d2.estado_confirmacion == POR_CONFIRMAR
     assert (d2.confirmacion_intentos, d2.confirmacion_reintento_at) == (1, AHORA + svc.PDF_AUTO_ESPERA)
@@ -397,7 +404,7 @@ async def test_s32_4_confirmed_row_with_empty_partes_rut_never_blocks_the_next_s
     assert _activa_id(db) == b.id
     drv = Registro()
     r = await _activa(db, drv)
-    assert _modales(drv) == ["modal:C-1002-2026", "modal:C-1002-2026"]
+    assert _modales(drv) == ["modal:C-1002-2026"]  # S33.3: one modal per causa
     assert r["busquedas"] == [b.id]
     assert _activa_id(db) is None
     assert svc.busqueda_activa_con_presupuesto(db, HOY, AHORA) is False
@@ -406,7 +413,8 @@ async def test_s32_4_confirmed_row_with_empty_partes_rut_never_blocks_the_next_s
 @pytest.mark.asyncio
 async def test_s32_4_state_arises_from_the_code_and_then_stalls(db):
     """A confirmed row lacking RUTs whose modal has no parsable Litigantes is written ``partes_rut=[]``
-    by ``_completar_confirmada``; once its PDF backoff ends it must not hold the next search back."""
+    by ``_completar_confirmada``; it must not hold the next search back. S33.3: that modal also has no
+    "Texto Demanda" form, so the row is marked ``""`` at once instead of backing off (was ``(None, 1)``)."""
     _catalogo(db)
     a = _busqueda(db, dias_atras=3)
     d = _fila(db, "C-1004-2026", a, estado=CONFIRMADA)
@@ -415,14 +423,14 @@ async def test_s32_4_state_arises_from_the_code_and_then_stalls(db):
     drv = SinLitigantes(vacios=("C-1004-2026",))
     await _activa(db, drv)
     d = _dem(db, "C-1004-2026")
-    assert (d.partes_rut, d.pdf_storage_key, d.pdf_intentos) == ([], None, 1)  # the state the code produces
+    assert (d.partes_rut, d.pdf_storage_key, d.pdf_intentos) == ([], "", 0)  # the state the code produces
     b = _busqueda(db, dias_atras=1)  # a newer search listed afterwards
     _fila(db, "C-1002-2026", b)
     later = AHORA + 2 * svc.PDF_AUTO_ESPERA  # the PDF backoff of C-1004 is over
     assert _activa_id(db, later) == b.id
     drv2 = Registro()
     await _activa(db, drv2, ahora=later)
-    assert _modales(drv2) == ["modal:C-1002-2026", "modal:C-1002-2026"]
+    assert _modales(drv2) == ["modal:C-1002-2026"]  # S33.3: one modal per causa
     assert svc.busqueda_activa_con_presupuesto(db, HOY, later) is False
     assert svc.hay_pdf_automatico(db, later) is False
 
@@ -487,10 +495,11 @@ async def test_preserve_the_hourly_ledger_counts_every_action_and_overshoots_by_
     a = _busqueda(db)
     _fila(db, "C-1002-2026", a)
     _fila(db, "C-1003-2026", a)
+    _fila(db, "C-1004-2026", a)  # S33.3: a third causa so the one-pass run reaches the budget
     drv = Registro()
     r = await _activa(db, drv)
     assert r.get("tope_hora") is True
-    assert drv.eventos == ["buscar:259:25-25", "modal:C-1002-2026", "modal:C-1003-2026",
-                           "modal:C-1002-2026", f"pdf:{DOC_2}"]
+    assert drv.eventos == ["buscar:259:24-25", "modal:C-1002-2026", f"pdf:{DOC_2}",
+                           "modal:C-1003-2026", f"pdf:{DOC_3}"]
     usadas = svc.acciones_usadas_hora(db, AHORA)
     assert usadas == len(drv.eventos) and usadas <= tope + 1  # the PDF after a paid modal never blocks
