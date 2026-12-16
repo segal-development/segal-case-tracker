@@ -4,12 +4,12 @@ import base64
 import binascii
 import json
 from datetime import datetime, time, timedelta, timezone
-from typing import List, Optional
+from typing import List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -20,6 +20,7 @@ from app.models.case_litigante import CaseLitigante
 from app.models.client import Client
 from app.models.document import Document
 from app.models.movement import Movement
+from app.models.sysgal_causa import SysgalCausa
 from app.utils.rut import normalize_rut
 from app.services.storage_service import GCSStorageBackend, get_storage_backend
 
@@ -27,6 +28,8 @@ from app.services.storage_service import GCSStorageBackend, get_storage_backend
 router = APIRouter()
 _CHILE_TZ = ZoneInfo("America/Santiago")
 _REPRESENTATIVE_PREFIXES = ("AB.", "ABG.", "AP.")
+TEXTO_MAX_CHARS = 20_000
+TRUNCATION_MARK = "…[truncado]"
 
 
 class SysgalMovimientoItem(BaseModel):
@@ -43,6 +46,8 @@ class SysgalMovimientoItem(BaseModel):
     rut_cliente: Optional[str] = None
     documento_url: Optional[str] = None
     documento_ruta: Optional[str] = None
+    sysgal_causa_id: Optional[int] = None
+    texto: Optional[str] = None
 
 
 class SysgalMovimientosResponse(BaseModel):
@@ -189,11 +194,55 @@ def _client_ruts_by_case(db: Session, case_ids: list[int]) -> dict[int, str]:
     return result
 
 
+def _sysgal_causa_ids_by_case(db: Session, case_ids: list[int]) -> dict[int, int]:
+    """Sysgal ``causa.id`` linked to each case, in one query.
+
+    Causas deleted in Sysgal are not a link. When several live causas point at
+    the same case, the lowest ``sysgal_id`` wins so the answer is stable.
+    """
+    if not case_ids:
+        return {}
+    result: dict[int, int] = {}
+    for sysgal_id, case_id in (
+        db.query(SysgalCausa.sysgal_id, SysgalCausa.case_id)
+        .filter(SysgalCausa.case_id.in_(case_ids), SysgalCausa.eliminada.is_(False))
+        .order_by(SysgalCausa.case_id, SysgalCausa.sysgal_id)
+        .all()
+    ):
+        result.setdefault(case_id, sysgal_id)
+    return result
+
+
+def _movement_text(documents: list[Document]) -> Optional[str]:
+    """Join the stored documents' text, capped at 20,000 chars with the mark.
+
+    The cap includes the mark. ``None`` when no stored document has text.
+    """
+    parts = [
+        document.texto
+        for document in documents
+        if document.status == "stored" and document.texto and document.texto.strip()
+    ]
+    if not parts:
+        return None
+    text = "\n\n".join(parts)
+    if len(text) <= TEXTO_MAX_CHARS:
+        return text
+    return text[: TEXTO_MAX_CHARS - len(TRUNCATION_MARK)] + TRUNCATION_MARK
+
+
 @router.get("/movimientos", response_model=SysgalMovimientosResponse)
 def list_previous_day_movements(
     desde: Optional[str] = Query(
         None,
         description="Cursor entregado como next_cursor por una respuesta anterior",
+    ),
+    cursor: Optional[Literal["actualizado"]] = Query(
+        None,
+        description=(
+            "Opcional. 'actualizado' ordena por (coalesce(actualizado_at, created_at), id): "
+            "un movimiento reaparece una vez cuando llega su texto. Requiere 'desde'."
+        ),
     ),
     page: int = Query(1, ge=1, description="Página solicitada"),
     per_page: int = Query(
@@ -211,10 +260,30 @@ def list_previous_day_movements(
     descending order. With ``desde``, returns every movement after that
     exclusive ``(created_at, id)`` position in ascending order, allowing a
     consumer that was offline for several days to resume without gaps.
+
+    With ``cursor=actualizado`` the position is
+    ``(coalesce(actualizado_at, created_at), id)`` instead, so a movement whose
+    text arrives after it was served appears once more. Clients that do not
+    send ``cursor`` keep the ``(created_at, id)`` contract unchanged.
     """
     base_query = db.query(Movement, Case).join(Case, Case.id == Movement.case_id)
     target = None
-    if desde:
+    by_update = cursor == "actualizado"
+    position = func.coalesce(Movement.actualizado_at, Movement.created_at)
+    if by_update:
+        if not desde:
+            raise HTTPException(
+                status_code=422, detail="cursor=actualizado requiere 'desde'"
+            )
+        cursor_at, cursor_id = _decode_cursor(desde)
+        base_query = base_query.filter(
+            or_(
+                position > cursor_at,
+                and_(position == cursor_at, Movement.id > cursor_id),
+            )
+        )
+        ordering = (position.asc(), Movement.id.asc())
+    elif desde:
         cursor_at, cursor_id = _decode_cursor(desde)
         base_query = base_query.filter(
             or_(
@@ -242,8 +311,9 @@ def list_previous_day_movements(
     movement_ids = [movement.id for movement, _case in rows]
     case_ids = list({case.id for _movement, case in rows})
     client_ruts = _client_ruts_by_case(db, case_ids)
+    sysgal_causa_ids = _sysgal_causa_ids_by_case(db, case_ids)
 
-    documents: dict[int, Document] = {}
+    documents_by_movement: dict[int, list[Document]] = {}
     if movement_ids:
         for document in (
             db.query(Document)
@@ -251,11 +321,12 @@ def list_previous_day_movements(
             .order_by(Document.movement_id, Document.id)
             .all()
         ):
-            documents.setdefault(document.movement_id, document)
+            documents_by_movement.setdefault(document.movement_id, []).append(document)
 
     items = []
     for movement, case in rows:
-        document = documents.get(movement.id)
+        movement_documents = documents_by_movement.get(movement.id, [])
+        document = movement_documents[0] if movement_documents else None
         items.append(
             SysgalMovimientoItem(
                 movimiento_id=movement.id,
@@ -274,12 +345,19 @@ def list_previous_day_movements(
                     or (document.pjud_url if document is not None else None)
                 ),
                 documento_ruta=document.gcs_path if document is not None else None,
+                sysgal_causa_id=sysgal_causa_ids.get(case.id),
+                texto=_movement_text(movement_documents),
             )
         )
 
     has_more = page * per_page < total
     next_cursor = None
-    if desde and items:
+    if by_update and items:
+        last_movement = rows[-1][0]
+        next_cursor = _encode_cursor(
+            last_movement.actualizado_at or last_movement.created_at, last_movement.id
+        )
+    elif desde and items:
         last_movement = rows[-1][0]
         next_cursor = _encode_cursor(last_movement.created_at, last_movement.id)
     elif not desde and items and not has_more:

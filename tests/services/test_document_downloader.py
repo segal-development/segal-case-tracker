@@ -810,3 +810,97 @@ class TestDocumentDownloaderPriorityOrder:
 
         docs = [self._doc(3), self._doc(1), self._doc(2)]
         assert [d.id for d in order_priority_first(docs)] == [3, 1, 2]
+
+
+# ---------------------------------------------------------------------------
+# Sysgal feed: Movement.actualizado_at moves when the movement's text arrives
+# ---------------------------------------------------------------------------
+
+def _seed_movement_with_pending_doc(db, movement_link=True):
+    from datetime import datetime as _dt
+
+    from app.models.case import Case
+    from app.models.court import Court
+    from app.models.document import Document
+    from app.models.lawyer import Lawyer
+    from app.models.movement import Movement
+
+    lawyer = Lawyer(rut="16021492-9", name="Firm")
+    court = Court(code="DL1", name="Juzgado", region="RM", type="civil")
+    db.add_all([lawyer, court])
+    db.commit()
+    case = Case(lawyer_id=lawyer.id, court_id=court.id, rol="C-9-2026", status="active")
+    db.add(case)
+    db.commit()
+    movement = Movement(
+        case_id=case.id,
+        description="Resolución",
+        movement_date=_dt(2026, 12, 1),
+        created_at=_dt(2026, 12, 1, 12),
+    )
+    db.add(movement)
+    db.commit()
+    doc = Document(
+        case_id=case.id,
+        movement_id=movement.id if movement_link else None,
+        status="pending",
+        pjud_endpoint="documentos/docuS.php",
+        pjud_token="FAKE_TOKEN",
+        doc_type="resolution",
+    )
+    db.add(doc)
+    db.commit()
+    return movement, doc
+
+
+async def _download(db, doc):
+    from app.services.document_downloader import DocumentDownloader
+
+    await DocumentDownloader().download_and_store(
+        pending_docs=[doc],
+        scraper=_make_scraper([b"%PDF-1.4 fake"]),
+        pjud_session=MagicMock(),
+        db=db,
+        storage_service=_make_storage_svc(),
+        limiter=_make_limiter(),
+        enabled=True,
+    )
+
+
+class TestMovementActualizadoAtOnTextArrival:
+    @pytest.mark.asyncio
+    async def test_stored_text_sets_movement_actualizado_at(self, db, monkeypatch):
+        monkeypatch.setattr(
+            "app.services.pdf_text.extraer_texto_pdf", lambda _b: "Texto de la resolución"
+        )
+        movement, doc = _seed_movement_with_pending_doc(db)
+        assert movement.actualizado_at is None
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert doc.texto == "Texto de la resolución"
+        assert movement.actualizado_at is not None
+        assert movement.actualizado_at >= doc.text_extracted_at
+
+    @pytest.mark.asyncio
+    async def test_empty_text_leaves_actualizado_at_null(self, db, monkeypatch):
+        monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: "")
+        movement, doc = _seed_movement_with_pending_doc(db)
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert doc.texto is None
+        assert movement.actualizado_at is None
+
+    @pytest.mark.asyncio
+    async def test_document_without_movement_touches_no_movement(self, db, monkeypatch):
+        monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: "Texto")
+        movement, doc = _seed_movement_with_pending_doc(db, movement_link=False)
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert doc.texto == "Texto"
+        assert movement.actualizado_at is None

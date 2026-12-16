@@ -143,6 +143,7 @@ class DocumentDownloader:
                     from app.services.pdf_text import extraer_texto_pdf
                     doc.texto = extraer_texto_pdf(pdf_bytes) or None
                     doc.text_extracted_at = datetime.utcnow()
+                    _mark_movement_text_available(db, doc)
                 except Exception:
                     logger.warning(
                         "text extraction failed for doc %s", doc.id, exc_info=True
@@ -171,6 +172,18 @@ class DocumentDownloader:
                     exc_info=True,
                 )
                 _mark_failed_after_error(db, doc, doc_id)
+
+
+def _mark_movement_text_available(db, doc: Document) -> None:
+    """A movement-linked document just stored non-empty text: its movement's
+    derived content changed, so the Sysgal feed serves it once more.
+    """
+    movement_id = getattr(doc, "movement_id", None)
+    if not doc.texto or movement_id is None:
+        return
+    from app.models.movement import mark_movement_content_updated
+
+    mark_movement_content_updated(db, movement_id)
 
 
 def _mark_failed_after_error(db, doc: "Document", doc_id) -> None:
