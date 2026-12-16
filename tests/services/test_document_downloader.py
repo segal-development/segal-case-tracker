@@ -904,3 +904,96 @@ class TestMovementActualizadoAtOnTextArrival:
         db.refresh(movement)
         assert doc.texto == "Texto"
         assert movement.actualizado_at is None
+
+
+# ---------------------------------------------------------------------------
+# S7.5: the movement's resumen is recomputed when its document text arrives
+# ---------------------------------------------------------------------------
+
+_ESCRITO_FICTICIO = (
+    "EN LO PRINCIPAL: Téngase presente; PRIMER OTROSÍ: Acompaña documento.\n\n"
+    "S.J.L. EN LO CIVIL DE SANTIAGO (9°)\n\n"
+    "TOMÁS IBACACHE ROJO, abogado, en autos ROL C-9-2026, a US. digo:\n"
+)
+
+
+@pytest.fixture
+def _feed_desde():
+    from app.services import app_settings
+
+    app_settings.clear_sysgal_feed_desde_cache()
+
+    def activate(db, value):
+        app_settings.set_text(db, app_settings.KEY_SYSGAL_FEED_DESDE, value)
+        db.commit()
+        app_settings.clear_sysgal_feed_desde_cache()
+
+    yield activate
+    app_settings.clear_sysgal_feed_desde_cache()
+
+
+class TestMovementResumenOnTextArrival:
+    @pytest.mark.asyncio
+    async def test_text_recomputes_resumen_and_bumps_actualizado_at(
+        self, db, monkeypatch, _feed_desde
+    ):
+        monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: _ESCRITO_FICTICIO)
+        movement, doc = _seed_movement_with_pending_doc(db)
+        movement.procedure = "Escrito"
+        movement.folio = "4"
+        movement.resumen = "Escrito — Resolución (folio 4)\n(sin texto del documento)"
+        db.commit()
+        _feed_desde(db, "2026-11-30")
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert movement.resumen == (
+            "Escrito — Resolución (folio 4)\n"
+            "En lo principal: Téngase presente;\n"
+            "Primer otrosí: Acompaña documento"
+        )
+        assert movement.actualizado_at is not None
+        assert movement.actualizado_at >= doc.text_extracted_at
+
+    @pytest.mark.asyncio
+    async def test_unset_setting_leaves_resumen_null_but_still_marks_text(
+        self, db, monkeypatch, _feed_desde
+    ):
+        """PRESERVE (T1): the text arrival still moves actualizado_at."""
+        monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: _ESCRITO_FICTICIO)
+        movement, doc = _seed_movement_with_pending_doc(db)
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert movement.resumen is None
+        assert movement.actualizado_at is not None
+
+    @pytest.mark.asyncio
+    async def test_movement_older_than_activation_is_not_summarized(
+        self, db, monkeypatch, _feed_desde
+    ):
+        monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: _ESCRITO_FICTICIO)
+        movement, doc = _seed_movement_with_pending_doc(db)  # created 2026-12-01
+        _feed_desde(db, "2026-12-05")
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert movement.resumen is None
+        assert movement.actualizado_at is not None
+
+    @pytest.mark.asyncio
+    async def test_empty_text_keeps_prefix_only_resumen(self, db, monkeypatch, _feed_desde):
+        monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: "")
+        movement, doc = _seed_movement_with_pending_doc(db)
+        movement.resumen = "Resolución\n(sin texto del documento)"
+        db.commit()
+        _feed_desde(db, "2026-11-30")
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert movement.resumen == "Resolución\n(sin texto del documento)"
+        assert movement.actualizado_at is None

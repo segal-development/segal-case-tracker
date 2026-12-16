@@ -528,3 +528,50 @@ def test_select_count_is_bounded_per_page(client, db):
 
     assert large_items == small_items + 15
     assert large_queries == small_queries
+
+
+# --- S7: rule-based resumen ----------------------------------------------------
+
+_T1_ITEM_KEYS = {
+    "movimiento_id", "fecha_movimiento", "encontrado_at", "etapa", "tramite",
+    "descripcion", "folio", "causa_id", "rol", "caratulado", "rut_cliente",
+    "documento_url", "documento_ruta", "sysgal_causa_id", "texto",
+}
+
+
+def test_items_carry_stored_resumen_and_null_when_not_computed(client, db):
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    early.resumen = (
+        "Resolución — Mero trámite (folio 1)\n"
+        "A lo principal, como se pide; al otrosí, téngase presente."
+    )
+    db.commit()
+
+    response = client.get(
+        URL,
+        params={"cursor": "actualizado", "desde": _activation_cursor(db)},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200
+    resumenes = {i["movimiento_id"]: i["resumen"] for i in response.json()["items"]}
+    assert resumenes == {early.id: early.resumen, late.id: None, today.id: None}
+
+
+def test_default_feed_unchanged_except_new_resumen_field(client, db):
+    """PRESERVE: the no-cursor feed keeps its items, order and fields; it only adds resumen."""
+    _seed_key(db)
+    _seed(db)
+    early, late, _today = _movements(db)
+    late.resumen = "Resolución — Segundo movimiento detectado ayer (folio 2, etapa Prueba)"
+    db.commit()
+
+    response = client.get(URL, headers=_auth())
+
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [i["movimiento_id"] for i in items] == [late.id, early.id]
+    assert all(set(i) == _T1_ITEM_KEYS | {"resumen"} for i in items)
+    assert [i["resumen"] for i in items] == [late.resumen, None]

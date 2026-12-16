@@ -4,7 +4,12 @@ Used for knobs that must be changeable without touching the station's environmen
 (the station reads them from the DB each time it runs).
 """
 
+import logging
+import threading
+import time
+from datetime import UTC, datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
@@ -60,7 +65,21 @@ KEY_RECONCILIAR_POR_TRIBUNAL = "reconciliar_por_tribunal"
 #: ISO time (UTC) the one-shot S5.3 re-prioritization of Sysgal-incorporated cases ran; absent = never.
 KEY_INCORPORADAS_PRIORIZADAS = "reconciliar_incorporadas_priorizadas_at"
 
+#: Sysgal feed activation (S7.5; text setting): ISO date ("2026-12-17", Chile midnight) or ISO
+#: datetime. Movements stored from then on get a rule-based ``movements.resumen``. Absent, empty
+#: or unparsable = no summary is computed. Read through :func:`sysgal_feed_desde` (short cache).
+KEY_SYSGAL_FEED_DESDE = "sysgal_feed_desde"
+#: How long a process trusts its last read of ``sysgal_feed_desde``: the per-case sync reads it
+#: from memory, so inserting movements costs no extra round-trip.
+FEED_DESDE_CACHE_SECONDS = 60
+
 DEFAULT_POR_DIA = 0  # 0 = OFF
+
+_logger = logging.getLogger(__name__)
+_CHILE_TZ = ZoneInfo("America/Santiago")
+_clock = time.monotonic
+_feed_desde_cache: tuple[float, datetime | None] | None = None  # (expires_at, value)
+_feed_desde_lock = threading.Lock()
 DEFAULT_POR_HORA = 10
 
 
@@ -102,6 +121,42 @@ def set_text(db: Session, key: str, value: str) -> None:
     else:
         row.value = value
     db.flush()
+
+
+def parse_feed_desde(value: str | None) -> datetime | None:
+    """ISO date/datetime -> naive UTC instant; a bare date or naive time is Chile local.
+
+    ``None`` for an absent, empty or unparsable value.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        _logger.warning("%s is not an ISO date: %r", KEY_SYSGAL_FEED_DESDE, value)
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_CHILE_TZ)
+    return parsed.astimezone(UTC).replace(tzinfo=None)
+
+
+def clear_sysgal_feed_desde_cache() -> None:
+    global _feed_desde_cache
+    with _feed_desde_lock:
+        _feed_desde_cache = None
+
+
+def sysgal_feed_desde(db: Session) -> datetime | None:
+    """Activation instant of the Sysgal feed summaries (naive UTC), or ``None`` when unset."""
+    global _feed_desde_cache
+    with _feed_desde_lock:
+        entry = _feed_desde_cache
+        if entry is not None and _clock() < entry[0]:
+            return entry[1]
+    value = parse_feed_desde(get_text(db, KEY_SYSGAL_FEED_DESDE))
+    with _feed_desde_lock:
+        _feed_desde_cache = (_clock() + FEED_DESDE_CACHE_SECONDS, value)
+    return value
 
 
 def get_ritmo(db: Session) -> dict:

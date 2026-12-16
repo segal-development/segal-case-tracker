@@ -177,13 +177,51 @@ class DocumentDownloader:
 def _mark_movement_text_available(db, doc: Document) -> None:
     """A movement-linked document just stored non-empty text: its movement's
     derived content changed, so the Sysgal feed serves it once more.
+
+    S7.5: when the movement was stored after ``sysgal_feed_desde``, its
+    ``resumen`` is recomputed with the text first, then the movement is marked.
     """
     movement_id = getattr(doc, "movement_id", None)
     if not doc.texto or movement_id is None:
         return
     from app.models.movement import mark_movement_content_updated
 
+    _recompute_movement_resumen(db, doc, movement_id)
     mark_movement_content_updated(db, movement_id)
+
+
+def _recompute_movement_resumen(db, doc: Document, movement_id: int) -> None:
+    """Rebuild the movement's rule-based summary from its documents' text (S7)."""
+    from app.models.document import Document as DocumentModel
+    from app.models.movement import Movement
+    from app.services import app_settings
+    from app.services.resumen_movimiento import corresponde_resumen, resumir
+
+    desde = app_settings.sysgal_feed_desde(db)
+    if desde is None:
+        return
+    movement = db.get(Movement, movement_id)
+    if movement is None or not corresponde_resumen(movement.created_at, desde):
+        return
+    # Same order as the feed's ``texto``: the movement's documents by id, so the
+    # main document's sumilla wins over an annex that arrives later.
+    others = (
+        db.query(DocumentModel)
+        .filter(
+            DocumentModel.movement_id == movement_id,
+            DocumentModel.id != doc.id,
+            DocumentModel.status == "stored",
+            DocumentModel.texto.isnot(None),
+        )
+        .all()
+    )
+    texts = [
+        d.texto for d in sorted([*others, doc], key=lambda d: d.id) if d.texto and d.texto.strip()
+    ]
+    movement.resumen = resumir(
+        movement.procedure, movement.description, movement.folio, movement.stage,
+        "\n\n".join(texts) or None,
+    )
 
 
 def _mark_failed_after_error(db, doc: "Document", doc_id) -> None:
