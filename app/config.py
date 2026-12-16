@@ -202,7 +202,7 @@ class Settings(BaseSettings):
     PUBLICO_FECHA_MAX_DETALLES: int = 0         # daily cap on modal reads; 0 = no daily cap (S3.1)
     # Slow pace of public searches (S22): pauses carry +/-25% random jitter.
     PUBLICO_PAUSA_TRIBUNAL_S: int = 60          # pause between tribunals
-    PUBLICO_PAUSA_DETALLE_S: int = 20           # pause before each detail (modal) open
+    PUBLICO_PAUSA_DETALLE_S: int = 10           # pause before each detail (modal) open (S35.2: was 20)
     PUBLICO_API_BASE_URL: str = ""              # public base of this API for the Excel "URL PDF" links; "" = request base
     PJUD_BLOQUEO_PAUSA_HORAS: int = 6          # S1: hours every PJUD job pauses after the F5 rejection page
     PUBLICO_MAX_ACCIONES_HORA: int = 180        # searches + modals + PDFs per Chile hour; 0 = no hourly cap

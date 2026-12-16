@@ -843,7 +843,7 @@ def _sim_busqueda(db, reloj, n_tribunales=20):
 
 @pytest.mark.asyncio
 async def test_pace_reaches_the_hourly_budget_with_the_default_pauses(db, monkeypatch):
-    """S28.5: 20 tribunals × 10 C causas, default pauses (60 s / 20 s), budget 90, tracking healthy.
+    """S28.5: 20 tribunals × 10 C causas, pauses 60 s / 20 s (the defaults before S35.2), budget 90, tracking healthy.
     Every full hour must spend (almost) the whole budget, never more."""
     from collections import Counter
 
