@@ -40,6 +40,10 @@ class Movement(Base):
     # so the item reappears once per change (migration 109). Set it only through
     # ``mark_movement_content_updated``.
     actualizado_at = Column(DateTime, nullable=True, index=True)
+    # Rule-based Spanish summary for the Sysgal feed (S7, app/services/resumen_movimiento.py).
+    # NULL when not computed: movements stored before ``sysgal_feed_desde`` or with the
+    # setting unset. Prefix-only on insert, recomputed when the document text arrives.
+    resumen = Column(Text, nullable=True)
     
     # Relationships
     case = relationship("Case", back_populates="movements")

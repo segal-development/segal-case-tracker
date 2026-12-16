@@ -20,10 +20,11 @@ Read-only, pull (Sysgal's cron, every 10 min). Auth: `X-API-Key` (same key as th
   oldest first. A movement is served once, when it is detected; a later text does not bring it back.
 - **`cursor=actualizado&desde=...`** (for Sysgal): every movement after the
   `(coalesce(actualizado_at, created_at), id)` position, ascending. `actualizado_at` moves whenever the
-  movement's derived content changes. Today that is its text becoming available (its document was
-  downloaded and had text); a later AI summary (`resumen`) will use the same mechanism. So a
-  movement first served with `texto: null` **appears once more** when its text arrives, and not
-  again after that. A movement whose text was already there when first read appears only once.
+  movement's derived content changes: its text becoming available (its document was downloaded
+  and had text), which also recomputes its `resumen`. So a movement first served with
+  `texto: null` **appears once more** when its text arrives (with the new `texto` and `resumen`).
+  A movement whose text was already there when first read appears only once. A one-off
+  recomputation of `resumen` (see below) also brings the changed movements back once.
 
 ### How Sysgal starts and resumes
 
@@ -33,7 +34,7 @@ Read-only, pull (Sysgal's cron, every 10 min). Auth: `X-API-Key` (same key as th
    `desde=WyIyMDI2LTEyLTE3VDEyOjAwOjAwWiIsMF0`. Only movements from then on are served (no history).
 2. Request `GET /api/sysgal/v1/movimientos?cursor=actualizado&desde=<cursor>&per_page=200`.
 3. Store each item by `movimiento_id` (upsert: insert, or overwrite the row if it exists). A
-   reappearing item carries the same `movimiento_id` with the new `texto`.
+   reappearing item carries the same `movimiento_id` with the new `texto` and `resumen`.
 4. If `next_cursor` is not null, store it as the new `desde`. If `has_more` is true, repeat step 2
    right away with it. If `next_cursor` is null (no new items), keep the stored `desde`.
 
@@ -51,7 +52,8 @@ items after `desde`.
    "descripcion": "Téngase presente", "folio": "12", "causa_id": 55, "rol": "C-123-2026",
    "caratulado": "BANCO/CLIENTE", "rut_cliente": "18765432-1",
    "documento_url": "https://...", "documento_ruta": "gs://...",
-   "sysgal_causa_id": 102, "texto": "PODER JUDICIAL ... "}]}
+   "sysgal_causa_id": 102, "texto": "PODER JUDICIAL ... ",
+   "resumen": "Resolución — Téngase presente (folio 12, etapa Discusión)\nTéngase presente el patrocinio y poder conferido."}]}
 ```
 
 New fields (present in every mode):
@@ -62,6 +64,24 @@ New fields (present in every mode):
   there are several. Capped at 20,000 characters **including** the mark: a longer text is cut and
   ends with `…[truncado]`. `null` when there is no document, it is not downloaded yet, or its text
   is empty (scanned PDF).
+- `resumen`: a short Spanish summary built by rules, without AI: it only quotes or condenses what
+  the movement and its document say. Same input, same output. At most 1,500 characters (a cut
+  summary ends with `…`). Lines separated by `\n`:
+  - First line, always: `<tramite> — <descripcion>`, plus `(folio N, etapa X)` when present.
+  - Escritos: the sumilla, one line per part, e.g.
+    `En lo principal: Opone excepciones;` / `Primer otrosí: Acompaña documentos`.
+  - Resoluciones: the operative part, from the first sentence opening with a resolution formula
+    (`Téngase`, `A lo principal`, `Se cita`, `No ha lugar`, `Traslado`, ...), about 600 characters.
+  - No text yet (no document, not downloaded, or a scanned PDF): the first line plus
+    `(sin texto del documento)`. When the text arrives the summary is recomputed and the item
+    reappears (`cursor=actualizado`).
+  - Text without a sumilla or a resolution formula: only the first line.
+
+  `null` when not computed: summaries exist only for movements detected from the activation
+  setting `sysgal_feed_desde` (CASE `app_text_settings`, ISO date in Chile time) onward; with it
+  unset nothing is computed. CASE can recompute a date range with
+  `scripts/recalcular_resumenes.py --desde AAAA-MM-DD --hasta AAAA-MM-DD [--aplicar]` (dry run
+  by default).
 
 `movimiento_id` is stable and unique: it is the idempotency key. Times are naive UTC (as before).
 `documento_ruta` can be turned into a temporary URL with `GET /api/sysgal/v1/documentos/url?ruta=`.

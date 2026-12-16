@@ -48,6 +48,7 @@ class SysgalMovimientoItem(BaseModel):
     documento_ruta: Optional[str] = None
     sysgal_causa_id: Optional[int] = None
     texto: Optional[str] = None
+    resumen: Optional[str] = None
 
 
 class SysgalMovimientosResponse(BaseModel):
@@ -347,6 +348,7 @@ def list_previous_day_movements(
                 documento_ruta=document.gcs_path if document is not None else None,
                 sysgal_causa_id=sysgal_causa_ids.get(case.id),
                 texto=_movement_text(movement_documents),
+                resumen=movement.resumen,
             )
         )
 
