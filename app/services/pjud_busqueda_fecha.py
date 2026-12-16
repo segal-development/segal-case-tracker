@@ -1496,8 +1496,11 @@ def busqueda_activa_con_presupuesto(db: Session, hoy: date, ahora: datetime | No
 
 def _cola_de_busqueda(db: Session, busqueda_id: int, ahora: datetime, con_pdf: bool) -> list[tuple[DemandaPublica, str]]:
     """S33.3: the active search's work in order, candidates and causas lacking their PDF together (one
-    pass each; S32.2's two phases are gone): S28.3 priority matches first, then the newest fecha de
-    ingreso."""
+    pass each; S32.2's two phases are gone).
+
+    S35.1: S28.3 priority matches first, then tribunal (its catalogue value), then the newest fecha de
+    ingreso. A tribunal's causas are consecutive, so they reuse its fresh search answer (``_filas_para``,
+    ``VIGENCIA_BUSQUEDA``): one search, then one modal + one PDF per causa."""
     valores = _valor_tribunal(db)
     filas = (
         db.query(DemandaPublica)
@@ -1508,7 +1511,7 @@ def _cola_de_busqueda(db: Session, busqueda_id: int, ahora: datetime, con_pdf: b
     cola = [(d, valores[d.tribunal.strip().lower()]) for d in filas
             if not _marcada(d) and d.tribunal.strip().lower() in valores]
     prio = _prioritarias(db) if cola else set()
-    cola.sort(key=lambda x: (x[0].id not in prio, -x[0].fecha_ingreso.toordinal(), x[1], x[0].id))
+    cola.sort(key=lambda x: (x[0].id not in prio, x[1], -x[0].fecha_ingreso.toordinal(), x[0].id))
     return cola
 
 

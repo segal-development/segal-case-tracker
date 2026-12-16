@@ -59,7 +59,7 @@ def test_defaults_no_daily_cap_and_180_actions_per_hour():
     f = settings.model_fields
     assert f["PUBLICO_FECHA_MAX_DETALLES"].default == 0
     assert f["PUBLICO_MAX_ACCIONES_HORA"].default == 180
-    assert f["PUBLICO_PAUSA_TRIBUNAL_S"].default == 60 and f["PUBLICO_PAUSA_DETALLE_S"].default == 20
+    assert f["PUBLICO_PAUSA_TRIBUNAL_S"].default == 60 and f["PUBLICO_PAUSA_DETALLE_S"].default == 10  # S35.2
 
 
 def test_cap_zero_never_runs_out_however_many_modals_were_opened(db):

@@ -184,7 +184,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 ## Tasks
 
-- [ ] **T35** — S35.1–S35.2: per-tribunal queue order with search reuse, modal pause 10 s, tests.
+- [x] **T35** — S35.1–S35.2: per-tribunal queue order with search reuse, modal pause 10 s, tests.
 
 - [x] **T34** — S34.1–S34.3: listing and active-search work share each run/hour, listing capped, tests.
 
@@ -465,3 +465,8 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **Unchanged (S34.3):** the tracking-health gate (checked again before each pause's work and before the post-listing work), the PJUD pause and its block propagation, the 03:30–04:30 window, and the 180/h total. The S28/S30 global queues still wait for any listing.
   - **Simulated (fake clock, 90/h budget, defaults otherwise):** with a listing and an active search together, each hour reaches 81–91 actions. Before this change, the hour got about 48 listing searches and little else, which matches L44's prod evidence.
 - L46 (16/12 12:54): measured after S34. Total actions went from 25–30/h up to 70–87/h (listing 10–18/h). Search #8 is at 154/230 tribunals. January PDFs are still only about 25–30/h (1,609/4,993). The limits are the 20 s pause before every modal and queue order: the queue is not grouped by tribunal, so the search cache rarely hits (about 3 actions per causa). Marcelo chose: order by tribunal plus a 10 s pause.
+- **L47 (16/12, T35 built; backend only, not deployed):**
+  - **Order (S35.1):** `_cola_de_busqueda` sorts by S28.3 priority, then the tribunal's catalogue value, then newest `fecha_ingreso` (was priority, then date). A tribunal's causas are consecutive, so `_filas_para` answers them from one search while it is fresh (20 min): 1 search + per causa 1 modal + 1 PDF. When the answer goes stale mid-group, the next causa searches again once (from the oldest queued causa of that tribunal up to its own day) and that answer serves the rest. Manual requests (S29) and the S28/S30 global queues keep their own order.
+  - **Pause (S35.2):** `PUBLICO_PAUSA_DETALLE_S` default 10 (was 20), same ±25 % jitter.
+  - **Tests:** `tests/services/test_busqueda_activa_s35.py` (order with priorities, 1 search + 5 modals + 5 PDFs per tribunal with a 2-min-per-causa fake clock, stale answer searched again once, 10 s default with jitter; PRESERVE: hourly cap, S34 listing share, S32.4 backoff, manual requests first).
+  - **Changed tests:** the default asserts in `test_pjud_busqueda_ritmo::test_defaults` and `test_pjud_busqueda_rapida::test_defaults_no_daily_cap_and_180_actions_per_hour` now expect 10. The scheduler pace simulations keep their explicit 20 s pause (their timings depend on it); one docstring no longer calls it the default.
