@@ -178,7 +178,13 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - S34.2 The active search never waits for a listing to finish. A listing never waits for the active search to finish.
   - S34.3 Tracking priority, the PJUD pause, the 180/h total cap, the tracking-health gate and the 03:30–04:30 window stay as they are.
 
+- S35 — Faster per-causa work inside the active search (Marcelo chose this, 16/12).
+  - S35.1 Inside the active search, the per-causa queue is ordered so that causas of the same tribunal are consecutive. Order: S28 priorities first, then tribunal, then newest `fecha_ingreso`. A tribunal's search answer is reused for all of its causas while it is fresh (VIGENCIA_BUSQUEDA), so a pass costs about 2 PJUD actions instead of 3.
+  - S35.2 The pause before each modal drops from 20 s to 10 s (same ±25% jitter). The 180/h total cap, the listing share, the PJUD block brake and tracking priority stay as they are.
+
 ## Tasks
+
+- [ ] **T35** — S35.1–S35.2: per-tribunal queue order with search reuse, modal pause 10 s, tests.
 
 - [x] **T34** — S34.1–S34.3: listing and active-search work share each run/hour, listing capped, tests.
 
@@ -458,3 +464,4 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **Listing cap:** `PUBLICO_LISTADO_MAX_ACCIONES_HORA` (default 40, 0 = no own cap). Listing searches are counted in a separate per-hour ledger key, `listado_por_hora` (`acciones_listado_hora`), inside the total `acciones_por_hora`. The total is checked first. When the listing's share is spent, the search stays `en_curso` with `pausa_hasta` at the next hour and `resumen["tope_listado"]`. The run goes on with the active search. Only `tope_hora` (the total) ends the run.
   - **Unchanged (S34.3):** the tracking-health gate (checked again before each pause's work and before the post-listing work), the PJUD pause and its block propagation, the 03:30–04:30 window, and the 180/h total. The S28/S30 global queues still wait for any listing.
   - **Simulated (fake clock, 90/h budget, defaults otherwise):** with a listing and an active search together, each hour reaches 81–91 actions. Before this change, the hour got about 48 listing searches and little else, which matches L44's prod evidence.
+- L46 (16/12 12:54): measured after S34. Total actions went from 25–30/h up to 70–87/h (listing 10–18/h). Search #8 is at 154/230 tribunals. January PDFs are still only about 25–30/h (1,609/4,993). The limits are the 20 s pause before every modal and queue order: the queue is not grouped by tribunal, so the search cache rarely hits (about 3 actions per causa). Marcelo chose: order by tribunal plus a 10 s pause.
