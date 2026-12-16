@@ -206,6 +206,7 @@ class Settings(BaseSettings):
     PUBLICO_API_BASE_URL: str = ""              # public base of this API for the Excel "URL PDF" links; "" = request base
     PJUD_BLOQUEO_PAUSA_HORAS: int = 6          # S1: hours every PJUD job pauses after the F5 rejection page
     PUBLICO_MAX_ACCIONES_HORA: int = 180        # searches + modals + PDFs per Chile hour; 0 = no hourly cap
+    PUBLICO_LISTADO_MAX_ACCIONES_HORA: int = 40  # S34: listing searches per Chile hour, inside the total; 0 = no own cap
     PUBLICO_MAX_PDF_PEDIDOS: int = 50           # S29: PDF requests in flight at once; more get 429
     # Allow-list of client IPs/CIDRs for the Sysgal patrocinio endpoint (comma-separated).
     # Empty = no restriction. Defense in depth: the API key is the real gate.

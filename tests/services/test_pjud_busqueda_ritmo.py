@@ -179,6 +179,43 @@ async def test_resumed_search_finishes_once_the_hour_rolls_over(db, monkeypatch)
     assert run.contadores["acciones_por_hora"]["2026-11-27T09"] >= 1 + len(drv.modales_abiertos)
 
 
+# --- S34: the listing's own share of the hour ------------------------------------------------------
+def test_s34_listing_cap_default():
+    assert settings.model_fields["PUBLICO_LISTADO_MAX_ACCIONES_HORA"].default == 40
+
+
+@pytest.mark.asyncio
+async def test_s34_listing_cap_pauses_only_the_listing_until_the_next_hour(db, monkeypatch):
+    """S34.1: at PUBLICO_LISTADO_MAX_ACCIONES_HORA the listing stops (not a failure) and waits for the
+    next hour; the hour's total budget keeps its room for the active search."""
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 10)
+    monkeypatch.setattr(settings, "PUBLICO_LISTADO_MAX_ACCIONES_HORA", 2)
+    b, trs = _b(db, 4)
+    drv = FakeDriver(tribunales=trs)
+    resumen = await _run(db, drv, b, [])
+    assert len(drv.busquedas) == 2
+    assert resumen.get("tope_listado") is True and "tope_hora" not in resumen
+    assert b.estado == "en_curso" and b.pausa_hasta == PROXIMA_HORA
+    assert b.tribunales_revisados == 2 and b.tribunales_fallidos == 0 and b.busquedas_fallidas == 0
+    assert svc.acciones_listado_hora(db, AHORA) == 2 and svc.acciones_usadas_hora(db, AHORA) == 2
+    assert svc._hay_presupuesto(db, HOY, AHORA) is True
+    await _run(db, drv, b, [], ahora=PROXIMA_HORA)  # next hour: the listing resumes
+    assert len(drv.busquedas) == 4 and b.estado == "lista"
+    assert svc.acciones_listado_hora(db, PROXIMA_HORA) == 2
+
+
+@pytest.mark.asyncio
+async def test_s34_preserve_the_total_cap_still_stops_the_listing_first(db, monkeypatch):
+    """S34.3: when the hour's total budget is spent before the listing's share, it is the total cap
+    (``tope_hora``) that stops the run, as before."""
+    monkeypatch.setattr(settings, "PUBLICO_MAX_ACCIONES_HORA", 1)
+    monkeypatch.setattr(settings, "PUBLICO_LISTADO_MAX_ACCIONES_HORA", 5)
+    b, trs = _b(db, 2)
+    resumen = await _run(db, FakeDriver(tribunales=trs), b, [])
+    assert resumen["tope_hora"] is True and "tope_listado" not in resumen
+    assert b.pausa_hasta == PROXIMA_HORA
+
+
 # --- S25 under S28: the daily modal cap stops the confirmation, never the listing ------------------
 @pytest.fixture
 def _sin_pausas(monkeypatch):

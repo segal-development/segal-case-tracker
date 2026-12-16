@@ -180,7 +180,7 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
 
 ## Tasks
 
-- [ ] **T34** — S34.1–S34.3: listing and active-search work share each run/hour, listing capped, tests.
+- [x] **T34** — S34.1–S34.3: listing and active-search work share each run/hour, listing capped, tests.
 
 - [x] **T33a** — S33.1–S33.4 backend: C-only, 4-column Excel, one-pass modal+PDF for every C causa, background ZIP per search with status and download, tests.
 - [ ] **T33b** — S33.4 front: Descargar ZIP button with its state, Excel from the new 4 columns.
@@ -452,3 +452,9 @@ Backend: segal-case-tracker, branch `feat/causas-nuevas-sin-abogado`. Front: seg
   - **Changed tests:** the S31 export tests (`test_demandas_publicas_listado/export/busquedas/rut_pdf/pdf_pedido/pdf_automatico`, `test_pjud_busqueda_rapida`) now assert the S33.2 columns; the S32.2 traces in `test_busqueda_activa` and the scheduler end-to-end test now assert the one-pass trace.
   - **Deploy order:** the front (T33b) must read the 4 columns before the backend ships.
 - L44 (16/12): measured in prod. The hourly ledger used 90–170 actions/h until 03:00. After search #8 (Sept 2025) started listing at 02:21, it used only 15–30 actions/h, because `_run_publico_busqueda` runs the listing exclusively (sync_scheduler.py:663/713) with a 60 s pause per tribunal. Search #5 PDFs stalled: about 37 causas/h on average overnight instead of about 60–90. #8 is at 122/230 tribunals.
+- **L45 (16/12, T34 built; backend only, not deployed):**
+  - **One worker per run:** `TrabajoActivo` holds the S32/S33 active-search state for the whole station run: the hourly ledger, the daily cap, tribunal answers reused for 20 min, the searches already worked, and the place in the current queue. `trabajar_busqueda_activa(trabajo=…)` continues it. Called without `trabajo`, it works as before.
+  - **Interleaving (S34.1):** `procesar_busqueda(entre_tribunales=…)` replaces the plain pause between tribunals. The pause (60 s ± 25 %) is spent on the active search, causa by causa (each causa is 1 modal + 1 PDF, and it is never split). The search stops once the pause has elapsed, and whatever time is left is slept. So the listing's next search never comes sooner than with the plain pause. A gap usually works 1–2 causas, so it lasts about 70–85 s. The pause runs outside the tribunal's error handling, so active-search work never counts as a failed tribunal. Manual PDF requests still go first (once per run). A search that gets its first candidates during the listing becomes the active one in a later pause.
+  - **Listing cap:** `PUBLICO_LISTADO_MAX_ACCIONES_HORA` (default 40, 0 = no own cap). Listing searches are counted in a separate per-hour ledger key, `listado_por_hora` (`acciones_listado_hora`), inside the total `acciones_por_hora`. The total is checked first. When the listing's share is spent, the search stays `en_curso` with `pausa_hasta` at the next hour and `resumen["tope_listado"]`. The run goes on with the active search. Only `tope_hora` (the total) ends the run.
+  - **Unchanged (S34.3):** the tracking-health gate (checked again before each pause's work and before the post-listing work), the PJUD pause and its block propagation, the 03:30–04:30 window, and the 180/h total. The S28/S30 global queues still wait for any listing.
+  - **Simulated (fake clock, 90/h budget, defaults otherwise):** with a listing and an active search together, each hour reaches 81–91 actions. Before this change, the hour got about 48 listing searches and little else, which matches L44's prod evidence.

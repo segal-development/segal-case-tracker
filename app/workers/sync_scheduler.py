@@ -636,6 +636,9 @@ async def _run_publico_busqueda(db: Session) -> dict:
     search has work, that work goes there instead: manual PDF requests first, then the active search
     (every causa confirmed, then its PDFs), one search after another. S30.3: once no search has work, the
     S28 queue and then the automatic PDF queue serve what no search owns, in the same session.
+    S34: the listing no longer runs alone. Each pause between its tribunals is spent on the active search
+    (``TrabajoActivo.entre_tribunales``), and the same worker goes on once the listing is over or waits for
+    the next hour (its own share, ``tope_listado``). Only the hour's total budget (``tope_hora``) ends the run.
     """
     from app.scrapper.pjud.civil import CivilScraper
     from app.scrapper.pjud.publico_fecha import PublicoFechaDriver
@@ -656,18 +659,22 @@ async def _run_publico_busqueda(db: Session) -> dict:
                 _catalogo_fallo_at = datetime.utcnow()
                 logger.exception("Publico fecha: tribunal catalogue refresh failed (non-fatal)")
         busqueda = svc.siguiente_busqueda(db)
+        trabajo = None
         if busqueda is not None:
             # S28.1: the listing opens no modal, so the daily modal cap does not apply to it.
-            listado = await svc.procesar_busqueda(db, driver, busqueda)
+            trabajo = svc.TrabajoActivo(db, driver)
+            listado = await svc.procesar_busqueda(db, driver, busqueda, entre_tribunales=trabajo.entre_tribunales)
             stats.update(listado)
             stats["busqueda_id"] = busqueda.id
+            if trabajo.usado:
+                stats["busqueda_activa"] = trabajo.resumen
             if listado.get("tope_hora"):
                 return stats
-        if svc.siguiente_busqueda(db) is None and svc.busqueda_activa_con_presupuesto(db, svc._chile_today()):
+        if svc.busqueda_activa_con_presupuesto(db, svc._chile_today()):  # S34.2: never waits for a listing
             if svc.seguimiento_fallando(db):
                 logger.info("Publico fecha: búsqueda activa omitida, el seguimiento está fallando")
                 return stats
-            stats["busqueda_activa"] = await svc.trabajar_busqueda_activa(db, driver)
+            stats["busqueda_activa"] = await svc.trabajar_busqueda_activa(db, driver, trabajo=trabajo)
         if svc.busqueda_activa(db) is not None:  # S32.1: the global queues wait for the searches
             return stats
         if svc.siguiente_busqueda(db) is None and svc.confirmacion_con_presupuesto(db, svc._chile_today()):
