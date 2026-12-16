@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 _LEDGER = "detalles_por_dia"  # {iso day: modal opens made that Chile day}
 _LEDGER_HORA = "acciones_por_hora"  # {"YYYY-MM-DDTHH" Chile hour: public PJUD actions made that hour} (S22.2)
+_LEDGER_LISTADO_HORA = "listado_por_hora"  # {Chile hour: the listing's share of those actions} (S34.1)
 _LEDGER_PDF = "pdf_ilegibles"  # {demanda id: unreadable reads of its requested PDF} (S29.3)
 
 __all__ = ["pdf_estado"]  # S29.4, re-exported for the station code and its tests
@@ -122,6 +123,10 @@ class _SinPresupuestoHora(Exception):
     """The hour's budget of PJUD actions is spent: stop the run cleanly (not a failure)."""
 
 
+class _SinPresupuestoListado(_SinPresupuestoHora):
+    """S34.1: the listing's own share of the hour is spent; the rest of the hour stays for the active search."""
+
+
 def _hora_chile(t: datetime) -> datetime:
     """Naive UTC ``t`` → naive Chile wall-clock time."""
     from zoneinfo import ZoneInfo
@@ -133,27 +138,40 @@ def _clave_hora(t: datetime) -> str:
     return _hora_chile(t).strftime("%Y-%m-%dT%H")
 
 
-def acciones_usadas_hora(db: Session, t: datetime) -> int:
-    """Public PJUD actions already made in the Chile hour of ``t``, summed from the persisted runs."""
+def _acciones_hora(db: Session, t: datetime, ledger: str) -> int:
     key = _clave_hora(t)
     total = 0
     for (cont,) in db.query(BusquedaFechaRun.contadores).all():
-        total += int(((cont or {}).get(_LEDGER_HORA) or {}).get(key, 0))
+        total += int(((cont or {}).get(ledger) or {}).get(key, 0))
     return total
 
 
-def _registrar_accion(db: Session, hoy: date, t: datetime) -> None:
-    """Count one public PJUD action in the Chile hour of ``t`` (committed, so a crash keeps it)."""
+def acciones_usadas_hora(db: Session, t: datetime) -> int:
+    """Public PJUD actions already made in the Chile hour of ``t``, summed from the persisted runs."""
+    return _acciones_hora(db, t, _LEDGER_HORA)
+
+
+def acciones_listado_hora(db: Session, t: datetime) -> int:
+    """S34.1: the listing's searches among those actions (already counted in ``acciones_usadas_hora``)."""
+    return _acciones_hora(db, t, _LEDGER_LISTADO_HORA)
+
+
+def _registrar_accion(db: Session, hoy: date, t: datetime, *, listado: bool = False) -> None:
+    """Count one public PJUD action in the Chile hour of ``t`` (committed, so a crash keeps it); a
+    listing search is also counted in the listing's own share (S34.1)."""
     run = db.query(BusquedaFechaRun).filter_by(fecha=hoy, corte=CORTE_TODOS).one_or_none()
     if run is None:
         run = BusquedaFechaRun(
             fecha=hoy, corte=CORTE_TODOS, status="done", contadores={}, started_at=datetime.utcnow()
         )
         db.add(run)
-    ledger = dict((run.contadores or {}).get(_LEDGER_HORA) or {})
     key = _clave_hora(t)
-    ledger[key] = int(ledger.get(key, 0)) + 1
-    run.contadores = {**(run.contadores or {}), _LEDGER_HORA: ledger}
+    contadores = dict(run.contadores or {})
+    for nombre in (_LEDGER_HORA, _LEDGER_LISTADO_HORA) if listado else (_LEDGER_HORA,):
+        ledger = dict(contadores.get(nombre) or {})
+        ledger[key] = int(ledger.get(key, 0)) + 1
+        contadores[nombre] = ledger
+    run.contadores = contadores
     db.commit()
 
 
@@ -170,13 +188,17 @@ class _Ritmo:
         if int(base) > 0:
             await self.sleep(base * self.rng.uniform(1 - JITTER, 1 + JITTER))
 
-    def reservar(self, db: Session, *, bloquear: bool = True) -> None:
-        """Count one action; raise when the hour's budget is already spent (``bloquear``)."""
+    def reservar(self, db: Session, *, bloquear: bool = True, listado: bool = False) -> None:
+        """Count one action; raise when the hour's budget is already spent (``bloquear``). A listing search
+        (``listado``) also needs room in the listing's own share (S34.1), checked after the total."""
         t = self.reloj()
         tope = int(settings.PUBLICO_MAX_ACCIONES_HORA)
         if bloquear and tope > 0 and acciones_usadas_hora(db, t) >= tope:
             raise _SinPresupuestoHora
-        _registrar_accion(db, self.hoy, t)
+        tope_listado = int(settings.PUBLICO_LISTADO_MAX_ACCIONES_HORA)
+        if listado and tope_listado > 0 and acciones_listado_hora(db, t) >= tope_listado:
+            raise _SinPresupuestoListado
+        _registrar_accion(db, self.hoy, t, listado=listado)
 
     def proxima_hora(self) -> datetime:
         return self.reloj().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
@@ -457,7 +479,7 @@ async def _buscar_tribunal(db, driver, b, trib: str, courts: dict, hoy: date, ri
     servidos = set(_servir_desde_cache(db, b, trib, nombre, hoy))
     faltan = [d for d in _dias(b.desde, b.hasta) if d not in servidos]
     for desde, hasta in _tramos(faltan):
-        ritmo.reservar(db)
+        ritmo.reservar(db, listado=True)
         filas = await driver.buscar(CORTE_TODOS, trib, desde, hasta)
         _listar_filas(db, b, filas, desde, hasta, courts)
     if faltan:
@@ -540,6 +562,18 @@ class _UnicaRechazada(Exception):
     """PJUD refused (or cut) the single search: fall back to the per-tribunal loop."""
 
 
+def _esperar_proxima_hora(db: Session, busqueda_id: int, ritmo: _Ritmo, resumen: dict,
+                          exc: _SinPresupuestoHora) -> None:
+    """The hour's budget (``tope_hora``) or the listing's own share of it (``tope_listado``, S34.1) is
+    spent: the search stays ``en_curso`` and waits for the next hour. Not a failure."""
+    db.rollback()
+    b = db.get(BusquedaPublica, busqueda_id)
+    b.estado = "en_curso"
+    b.pausa_hasta = ritmo.proxima_hora()
+    db.commit()
+    resumen["tope_listado" if isinstance(exc, _SinPresupuestoListado) else "tope_hora"] = True
+
+
 async def _busqueda_unica(db, driver, b, tribunales: list[str], courts: dict, hoy: date, ritmo: _Ritmo) -> None:
     """S3.3: corte "Todos" and no tribunal, one call per run of days not closed in the cache.
 
@@ -552,7 +586,7 @@ async def _busqueda_unica(db, driver, b, tribunales: list[str], courts: dict, ho
     cerrados = set.intersection(*servidos) if servidos else set()
     faltan = [d for d in _dias(b.desde, b.hasta) if d not in cerrados]
     for desde, hasta in _tramos(faltan):
-        ritmo.reservar(db)
+        ritmo.reservar(db, listado=True)
         try:
             filas = await driver.buscar_todos(desde, hasta)
         except (PJUDBlockedError, _SinPresupuestoHora):
@@ -580,6 +614,7 @@ async def procesar_busqueda(
     sleep=None,
     rng=None,
     reloj=None,
+    entre_tribunales=None,
 ) -> dict:
     """S28.1 listing phase: run (or resume) one search with corte "0" over its tribunals.
 
@@ -599,11 +634,19 @@ async def procesar_busqueda(
     refusal is remembered for this search); on success every catalogue tribunal is listed.
     ``resumen["busqueda_unica"]`` says whether the single search was used. ``resumen["tope"]`` is
     always False: the daily modal cap only applies to the confirmation queue.
+
+    S34.1: the listing's searches also count in its own hourly share (``PUBLICO_LISTADO_MAX_ACCIONES_HORA``);
+    when that share is spent the search waits for the next hour like above, but with
+    ``resumen["tope_listado"]`` (the hour's total budget still has room for the active search).
+    ``entre_tribunales(base)`` replaces the plain pause between tribunals: the station spends it on the
+    active search (``TrabajoActivo.entre_tribunales``). It runs outside the tribunal's error handling, so
+    nothing it does is ever recorded as a failed tribunal; a PJUD block still propagates.
     """
     hoy = hoy or _chile_today()
     ahora_dado = ahora is not None
     ahora = ahora or datetime.utcnow()
     ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora_dado else None))
+    pausa = entre_tribunales or ritmo.pausar
     tribunales = _tribunales_de(db, b)
     b.estado = "en_curso"
     b.iniciada_at = b.iniciada_at or datetime.utcnow()
@@ -626,13 +669,8 @@ async def procesar_busqueda(
     ):
         try:
             await _busqueda_unica(db, driver, b, tribunales, courts, hoy, ritmo)
-        except _SinPresupuestoHora:
-            db.rollback()
-            b = db.get(BusquedaPublica, b.id)
-            b.estado = "en_curso"
-            b.pausa_hasta = ritmo.proxima_hora()
-            db.commit()
-            resumen["tope_hora"] = True
+        except _SinPresupuestoHora as exc:
+            _esperar_proxima_hora(db, b.id, ritmo, resumen, exc)
             resumen["busqueda_unica"] = _unica_estado(db, b.id) is True
             return resumen
         except PJUDBlockedError:
@@ -653,17 +691,12 @@ async def procesar_busqueda(
             cola = []
     seguidos = 0
     for i, trib in enumerate(cola):
+        if i > 0:
+            await pausa(settings.PUBLICO_PAUSA_TRIBUNAL_S)
         try:
-            if i > 0:
-                await ritmo.pausar(settings.PUBLICO_PAUSA_TRIBUNAL_S)
             await _buscar_tribunal(db, driver, b, trib, courts, hoy, ritmo)
-        except _SinPresupuestoHora:
-            db.rollback()
-            b = db.get(BusquedaPublica, b.id)
-            b.estado = "en_curso"
-            b.pausa_hasta = ritmo.proxima_hora()
-            db.commit()
-            resumen["tope_hora"] = True
+        except _SinPresupuestoHora as exc:
+            _esperar_proxima_hora(db, b.id, ritmo, resumen, exc)
             return resumen
         except PJUDBlockedError:
             db.rollback()  # PJUD block (S1): not the search's fault; the scheduler pauses
@@ -1519,18 +1552,25 @@ async def _una_pasada(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], d: D
 
 
 async def _recorrer(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], cache: dict, cola: list,
-                    resumen: dict, estado: dict, *, con_pdf: bool = False) -> bool:
+                    resumen: dict, estado: dict, *, con_pdf: bool = False, pos: list[int] | None = None,
+                    parar=None) -> bool:
     """Work ``cola`` in order; True when the run must stop (daily cap, hourly budget, 3 failures in a row).
 
     Each causa's tribunal is searched (the answer reused while fresh, S28) and its modal opened: a
     requested PDF is read right after it (S29.3); a candidate is confirmed and, with ``con_pdf``, its PDF
     read in the same pass (S33.3); a reviewed causa without a PDF gets its PDF (+ extractor when sin
     abogado, S30.2). A PJUD block propagates.
+
+    S34: ``pos`` (``[index]``) keeps the place in ``cola``; ``parar()``, checked after each causa, pauses
+    the walk there (False with ``pos[0] < len(cola)``) so the next listing pause resumes it.
     """
-    for d, valor in cola:
+    pos = pos if pos is not None else [0]
+    while pos[0] < len(cola):
+        d, valor = cola[pos[0]]
         if cap[0] <= 0:
             resumen["tope"] = True
             return True
+        pos[0] += 1
         paso = _paso(d)
         try:
             filas = await _filas_para(db, driver, ritmo, cache, valor, d, cola)
@@ -1555,11 +1595,14 @@ async def _recorrer(db, driver, ritmo: _Ritmo, hoy: date, cap: list[int], cache:
             _fallo_causa(db, d, ritmo, resumen, estado, exc, "causa", paso)
         if estado["seguidos"] >= FRENO_FALLOS_SEGUIDOS:
             return True
+        if parar is not None and parar():
+            return False
     return False
 
 
 async def trabajar_busqueda_activa(
-    db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None, sleep=None, rng=None, reloj=None
+    db: Session, driver, *, trabajo: TrabajoActivo | None = None, hoy: date | None = None,
+    ahora: datetime | None = None, sleep=None, rng=None, reloj=None
 ) -> dict:
     """S32/S33: one search at a time, complete, inside the S22 hourly budget and the daily modal cap.
 
@@ -1569,25 +1612,89 @@ async def trabajar_busqueda_activa(
     without a lawyer. When it has no work left, the next active search starts in the same run. A failure
     backs the causa off and the next one proceeds (S30.4/S32.4); 3 failures in a row stop the run. A search
     is worked at most once per run (a causa opened at most once). ``busquedas`` lists the searches worked.
+
+    S34: ``trabajo`` continues the run's ``TrabajoActivo`` (already worked in the listing's pauses).
     """
-    hoy = hoy or _chile_today()
-    ritmo = _Ritmo(hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
-    resumen: dict = {"confirmadas": 0, "con_abogado": 0, "no_disponibles": 0, "completadas": 0, "fallos": 0,
-                     "pdfs": 0, "sin_texto_demanda": 0, "busquedas": []}
-    estado = {"seguidos": 0}
-    cap = [presupuesto_restante(db, hoy)]
-    cache: dict = {}
-    pedidos = [x for x in _pendientes_pjud(db, ritmo.reloj()) if _pedido(x[0])]
-    if await _recorrer(db, driver, ritmo, hoy, cap, cache, pedidos, resumen, estado):
-        return resumen
-    con_pdf = pdf_automatico_activo(db)
-    fuera: set[int] = set()  # searches dropped by this run; the next search is worked instead
-    while (b := busqueda_activa(db, ritmo.reloj(), excluir=fuera)) is not None:
-        fuera.add(b.id)  # worked once per run: a causa is opened at most once
-        cola = _cola_de_busqueda(db, b.id, ritmo.reloj(), con_pdf)
-        if not cola:
-            continue
-        resumen["busquedas"].append(b.id)
-        if await _recorrer(db, driver, ritmo, hoy, cap, cache, cola, resumen, estado, con_pdf=con_pdf):
-            break
-    return resumen
+    trabajo = trabajo or TrabajoActivo(db, driver, hoy=hoy, ahora=ahora, sleep=sleep, rng=rng, reloj=reloj)
+    await trabajo.avanzar()
+    return trabajo.resumen
+
+
+class TrabajoActivo:
+    """S32/S33 work of the active search, resumable (S34.1): one state for the whole station run.
+
+    The run spends the listing's pauses between tribunals on it (``entre_tribunales``) and goes on with it
+    once the listing is over (``trabajar_busqueda_activa``). The state is the hourly ledger and the daily
+    cap, the tribunal answers reused while fresh, the searches already worked (a causa is opened at most
+    once per run) and the place in the current queue.
+    """
+
+    def __init__(self, db: Session, driver, *, hoy: date | None = None, ahora: datetime | None = None,
+                 sleep=None, rng=None, reloj=None):
+        self.db, self.driver = db, driver
+        self.hoy = hoy or _chile_today()
+        self.ritmo = _Ritmo(self.hoy, sleep, rng, reloj or ((lambda: ahora) if ahora is not None else None))
+        self.resumen: dict = {"confirmadas": 0, "con_abogado": 0, "no_disponibles": 0, "completadas": 0,
+                              "fallos": 0, "pdfs": 0, "sin_texto_demanda": 0, "busquedas": []}
+        self.estado = {"seguidos": 0}
+        self.cap = [presupuesto_restante(db, self.hoy)]
+        self.cache: dict = {}
+        self.fuera: set[int] = set()  # searches already worked by this run; the next one is worked instead
+        self.pedidos_servidos = False
+        self.con_pdf: bool | None = None
+        self.cola: list | None = None
+        self.cola_con_pdf = False
+        self.pos = [0]
+        self.usado = False  # some queue was worked in this run
+        self.parado = False  # daily cap, hourly budget or 3 failures in a row: nothing more in this run
+
+    def _siguiente_cola(self) -> list | None:
+        """The manual PDF requests of any search first (once per run), then the active search's queue."""
+        reloj = self.ritmo.reloj
+        if not self.pedidos_servidos:
+            self.pedidos_servidos = True
+            pedidos = [x for x in _pendientes_pjud(self.db, reloj()) if _pedido(x[0])]
+            if pedidos:
+                self.cola_con_pdf = False
+                return pedidos
+        if self.con_pdf is None:
+            self.con_pdf = pdf_automatico_activo(self.db)
+        while (b := busqueda_activa(self.db, reloj(), excluir=self.fuera)) is not None:
+            self.fuera.add(b.id)
+            cola = _cola_de_busqueda(self.db, b.id, reloj(), self.con_pdf)
+            if cola:
+                self.resumen["busquedas"].append(b.id)
+                self.cola_con_pdf = self.con_pdf
+                return cola
+        return None
+
+    async def avanzar(self, parar=None) -> None:
+        """Work causas in order until ``parar()`` says so (checked before resuming and after each causa), no
+        work is left, or the run must stop. Without ``parar`` it works until one of the latter two."""
+        while not self.parado:
+            if parar is not None and parar():
+                return
+            if self.cola is None:
+                self.cola, self.pos = self._siguiente_cola(), [0]
+                if self.cola is None:
+                    return
+                self.usado = True
+            if await _recorrer(self.db, self.driver, self.ritmo, self.hoy, self.cap, self.cache, self.cola,
+                               self.resumen, self.estado, con_pdf=self.cola_con_pdf, pos=self.pos, parar=parar):
+                self.parado = True
+                return
+            if self.pos[0] < len(self.cola):
+                return  # paused by ``parar``: resumed in the next listing pause
+            self.cola = None
+
+    async def entre_tribunales(self, base: int) -> None:
+        """S34.1: the listing's pause between tribunals (``base`` s, +/-25 % jitter) is spent on the active
+        search, causa by causa, while it lasts; what is left of it is slept, so the listing's next search
+        never comes sooner than with the plain pause. Not while tracking is failing (S2)."""
+        espera = base * self.ritmo.rng.uniform(1 - JITTER, 1 + JITTER) if int(base) > 0 else 0.0
+        fin = self.ritmo.reloj() + timedelta(seconds=espera)
+        if espera > 0 and not self.parado and not seguimiento_fallando(self.db):
+            await self.avanzar(lambda: self.ritmo.reloj() >= fin)
+        resto = min(espera, (fin - self.ritmo.reloj()).total_seconds())
+        if resto > 0:
+            await self.ritmo.sleep(resto)

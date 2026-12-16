@@ -735,12 +735,14 @@ def _instalar_reloj(monkeypatch, reloj):
     monkeypatch.setattr(ss, "egress_allowed", lambda: (True, "9.9.9.9", "allowed"))
 
 
-def _sim_fakes(reloj, acciones, *, filas_por_tribunal=10, durs=(15, 10, 5), vida_token=None, todos=None):
+def _sim_fakes(reloj, acciones, *, filas_por_tribunal=10, durs=(15, 10, 5), vida_token=None, todos=None,
+               traza=None):
     """Scraper + driver whose PJUD calls take fake time and are logged with their Chile hour.
 
     ``vida_token`` (seconds) models the detalle JWT of a search answer (~30 min, L7): a modal opened
     with an older token waits for the modal 60 s and fails (logged as ``modal_vencido``). ``todos``
     (catalogue values) adds the single corte-"Todos" search (S3.3): one call answers all of them.
+    ``traza`` (S34), when given, also gets ``(chile hour, time, kind, (tribunal, desde, hasta) or rol)`` per call.
     """
     from datetime import timedelta
     from pathlib import Path
@@ -779,12 +781,14 @@ def _sim_fakes(reloj, acciones, *, filas_por_tribunal=10, durs=(15, 10, 5), vida
         def __init__(self, page):
             pass
 
-        def _log(self, que):
+        def _log(self, que, arg=None):
             acciones.append((svc._clave_hora(reloj.t), que))
+            if traza is not None:
+                traza.append((svc._clave_hora(reloj.t), reloj.t, que, arg))
 
         async def buscar(self, corte, trib, desde, hasta):
             reloj.avanzar(t_buscar)
-            self._log("buscar")
+            self._log("buscar", (trib, desde, hasta))
             return _filas(trib, desde)
 
         async def buscar_todos(self, desde, hasta):
@@ -800,7 +804,7 @@ def _sim_fakes(reloj, acciones, *, filas_por_tribunal=10, durs=(15, 10, 5), vida
                 self._log("modal_vencido")
                 raise RuntimeError("Page.wait_for_function: Timeout 60000ms exceeded")
             reloj.avanzar(t_modal)
-            self._log("modal")
+            self._log("modal", fila.rol)
             return con if int(fila.rol.split("-")[1][-2:]) % 3 == 0 else sin
 
         async def descargar_demanda(self, valor):
@@ -1099,3 +1103,216 @@ async def test_with_the_pdf_switch_off_a_fully_confirmed_search_triggers_no_run(
     run, eg = await _hook(db)
     run.assert_not_called()
     eg.assert_not_called()
+
+
+# --- S34: a listing shares the run and the hour with the active search ------------------------------
+LISTADO_S34 = [str(500 + i) for i in range(20)]
+ACTIVA_S34 = ["600", "601", "602", "603"]
+SIM_INICIO = datetime(2026, 12, 9, 12, 0)  # 09:00 Chile
+B_RANGO = (date(2026, 12, 1), date(2026, 12, 5))
+
+
+def _s34_escenario(db, reloj, *, listado=LISTADO_S34, activa=ACTIVA_S34):
+    """L44: an older listed search A (the active one) whose C causas are still to open, and a newer
+    pending search B still to list. Returns (A, B); either is None when its tribunals are empty."""
+    from app.models.busqueda_publica import BusquedaPublicaDemanda
+    from app.models.demanda_publica import POR_CONFIRMAR, DemandaPublica
+
+    for v in [*listado, *activa]:
+        db.add(TribunalPublico(value=v, nombre=f"Juzgado {v}", actualizado_at=reloj.t))
+    a = b = None
+    if activa:
+        a = BusquedaPublica(desde=date(2026, 11, 10), hasta=date(2026, 11, 10), tribunales=list(activa),
+                            estado="lista", creada_at=reloj.t - timedelta(days=1))
+        db.add(a)
+        db.flush()
+        for v in activa:
+            for i in range(10):
+                d = DemandaPublica(rol=f"C-{v}{i:02d}-2026", tribunal=f"Juzgado {v}", caratulado="x",
+                                   fecha_ingreso=date(2026, 11, 10), litigantes=[],
+                                   estado_confirmacion=POR_CONFIRMAR)
+                db.add(d)
+                db.flush()
+                db.add(BusquedaPublicaDemanda(busqueda_id=a.id, demanda_id=d.id))
+    if listado:
+        b = BusquedaPublica(desde=B_RANGO[0], hasta=B_RANGO[1], tribunales=list(listado),
+                            estado="pendiente", creada_at=reloj.t)
+        db.add(b)
+    db.commit()
+    return a, b
+
+
+async def _s34_correr(db, reloj, *, horas=None, driver_cls=None, **fakes):
+    """One hook run (``horas`` None) or the 5-minute job for ``horas``; returns (traza, abiertos)."""
+    traza: list = []
+    scraper, driver, abiertos = _sim_fakes(reloj, [], traza=traza, **fakes)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", (driver_cls or (lambda d: d))(driver)):
+        if horas is None:
+            await ss._procesar_busquedas_publicas(db)
+        else:
+            await _simular(db, reloj, horas)
+    return traza, abiertos
+
+
+def _listados(traza, tribunales=LISTADO_S34, hora=None):
+    """Times of the listing's tribunal searches (optionally only those of one Chile hour): B's whole range,
+    unlike the active search's own search of a causa's tribunal (its day only)."""
+    return [t for h, t, que, arg in traza
+            if que == "buscar" and arg[0] in tribunales and arg[1:] == B_RANGO and hora in (None, h)]
+
+
+def _modales(traza, prefijo="C-60", hora=None):
+    """Times of the modals opened for the active search A's causas (ROL C-60xxx)."""
+    return [t for h, t, que, arg in traza if que == "modal" and arg.startswith(prefijo) and hora in (None, h)]
+
+
+@pytest.mark.asyncio
+async def test_s34_listing_and_active_search_both_progress_in_the_same_run(db, monkeypatch):
+    """S34.1/S34.2 (L44): one station run lists B one tribunal at a time and works the active search A
+    in each pause between tribunals, instead of listing B alone while A waits. The listing's pause
+    between its own requests still holds."""
+    _pace_cfg(monkeypatch)
+    reloj = _Reloj(SIM_INICIO)
+    _instalar_reloj(monkeypatch, reloj)
+    _s34_escenario(db, reloj)
+    traza, abiertos = await _s34_correr(db, reloj)
+    assert abiertos["browsers"] == 1
+    listado, modales = _listados(traza), _modales(traza)
+    assert len(listado) >= 3 and modales
+    entre = [t for t in modales if listado[0] < t < listado[-1]]
+    assert len(entre) >= len(listado) - 1, (len(entre), len(listado))
+    assert min((b - a).total_seconds() for a, b in zip(listado, listado[1:], strict=False)) >= 60
+
+
+@pytest.mark.asyncio
+async def test_s34_the_listing_cap_is_honored_and_the_active_search_keeps_working(db, monkeypatch):
+    """S34.1: the listing uses at most PUBLICO_LISTADO_MAX_ACCIONES_HORA per hour; then it waits for the
+    next hour while the active search goes on in the same hour, and it resumes in the next one."""
+    _pace_cfg(monkeypatch)
+    monkeypatch.setattr(settings, "PUBLICO_LISTADO_MAX_ACCIONES_HORA", 5)
+    reloj = _Reloj(SIM_INICIO)
+    _instalar_reloj(monkeypatch, reloj)
+    _s34_escenario(db, reloj)
+    traza, _ = await _s34_correr(db, reloj, horas=2)
+    hora_1, hora_2 = "2026-12-09T09", "2026-12-09T10"
+    listado_1 = _listados(traza, hora=hora_1)
+    assert len(listado_1) == 5
+    assert [t for t in _modales(traza, hora=hora_1) if t > listado_1[-1]]
+    assert 0 < len(_listados(traza, hora=hora_2)) <= 5
+
+
+@pytest.mark.asyncio
+async def test_s34_while_a_listing_runs_the_hour_reaches_the_budget_and_never_passes_it(db, monkeypatch):
+    """L44: with a listing running, the hour used 15-30 actions. S34.1/S34.3: the hour now reaches the
+    total budget (90 here) and never passes it; the listing stays inside its own share (40)."""
+    from collections import Counter
+
+    _pace_cfg(monkeypatch)
+    reloj = _Reloj(SIM_INICIO)
+    _instalar_reloj(monkeypatch, reloj)
+    listado = [str(500 + i) for i in range(60)]
+    _s34_escenario(db, reloj, listado=listado, activa=[str(600 + i) for i in range(8)])
+    traza, _ = await _s34_correr(db, reloj, horas=2)
+    por_hora = Counter(h for h, *_ in traza)
+    for hora in ("2026-12-09T09", "2026-12-09T10"):
+        assert 0 < len(_listados(traza, listado, hora)) <= 40, hora
+        assert 81 <= por_hora[hora] <= 91, por_hora  # a PDF after a paid modal may pass the cap by one
+
+
+@pytest.mark.asyncio
+async def test_s34_preserve_the_active_search_alone_works_as_before(db, monkeypatch):
+    """No listing: causas follow each other with only the detail pause (20 s + modal 10 s + PDF 5 s, plus
+    a 15 s search on a new tribunal), never a listing pause, and the hour reaches the budget."""
+    from collections import Counter
+
+    _pace_cfg(monkeypatch)
+    reloj = _Reloj(SIM_INICIO)
+    _instalar_reloj(monkeypatch, reloj)
+    _s34_escenario(db, reloj, listado=[])
+    traza, _ = await _s34_correr(db, reloj, horas=1)
+    modales = _modales(traza)
+    assert len(modales) == 40
+    assert {(b - a).total_seconds() for a, b in zip(modales, modales[1:], strict=False)} == {35, 50}
+    assert 81 <= Counter(h for h, *_ in traza)["2026-12-09T09"] <= 91
+
+
+@pytest.mark.asyncio
+async def test_s34_preserve_a_listing_alone_keeps_its_pause_between_tribunals(db, monkeypatch):
+    """No active-search work: the listing runs as before, one search per tribunal, 60 s apart."""
+    _pace_cfg(monkeypatch)
+    reloj = _Reloj(SIM_INICIO)
+    _instalar_reloj(monkeypatch, reloj)
+    _, b = _s34_escenario(db, reloj, activa=[])
+    traza, _ = await _s34_correr(db, reloj, filas_por_tribunal=0)
+    listado = _listados(traza)
+    assert len(listado) == 20 and [que for _, _, que, _ in traza] == ["buscar"] * 20
+    assert {(b - a).total_seconds() for a, b in zip(listado, listado[1:], strict=False)} == {75}  # 60 s + search
+    assert b is not None
+    db.refresh(b)
+    assert b.estado == "lista"
+
+
+@pytest.mark.asyncio
+async def test_s34_preserve_tracking_failing_lists_without_working_the_active_search(db, monkeypatch):
+    """S34.3: the tracking-health gate still holds the active search (a run already started lists only);
+    the hook starts no run at all."""
+    from app.services import pjud_busqueda_fecha as svc
+
+    _pace_cfg(monkeypatch)
+    reloj = _Reloj(SIM_INICIO)
+    _instalar_reloj(monkeypatch, reloj)
+    _s34_escenario(db, reloj)
+    monkeypatch.setattr(svc, "seguimiento_fallando", lambda _db: True)
+    traza, abiertos = await _s34_correr(db, reloj)
+    assert abiertos["browsers"] == 0
+    scraper, driver, _ = _sim_fakes(reloj, [], traza=traza)
+    with patch("app.scrapper.pjud.civil.CivilScraper", scraper), \
+         patch("app.scrapper.pjud.publico_fecha.PublicoFechaDriver", driver):
+        await ss._run_publico_busqueda(db)
+    assert len(_listados(traza)) == 20 and _modales(traza) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caso", ["ventana", "pausa_pjud"])
+async def test_s34_preserve_window_and_pjud_pause_hold_the_listing_and_the_active_search(db, caso):
+    """S34.3: with a listing and active-search work both pending, the 03:30-04:30 window and the PJUD
+    pause still start no run."""
+    _catalogo(db)
+    _de_busqueda(db)
+    _pendiente(db)
+    run, _ = await _hook(db)
+    run.assert_awaited_once()
+    if caso == "ventana":
+        run, eg = await _hook(db, now=NOW.replace(hour=4, minute=0))
+    else:
+        with patch.object(ss, "_pjud_en_pausa", return_value=True):
+            run, eg = await _hook(db)
+    run.assert_not_called()
+    eg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_s34_preserve_a_pjud_block_met_in_a_listing_pause_ends_the_run(db, monkeypatch):
+    """S34.3: a PJUD block met by the active search while the listing waits propagates like any other
+    block: the hook hands it to the PJUD pause, and no further tribunal is listed in that run."""
+    from app.scrapper.pjud.exceptions import PJUDBlockedError
+
+    _pace_cfg(monkeypatch)
+    reloj = _Reloj(SIM_INICIO)
+    _instalar_reloj(monkeypatch, reloj)
+    _s34_escenario(db, reloj)
+
+    def bloqueado(driver):
+        class Bloqueado(driver):
+            async def abrir_detalle(self, fila):
+                raise PJUDBlockedError(url="https://oficinajudicialvirtual.pjud.cl/")
+        return Bloqueado
+
+    atender = AsyncMock()
+    with patch.object(ss, "_atender_rechazo_pjud", atender):
+        traza, _ = await _s34_correr(db, reloj, driver_cls=bloqueado)
+    atender.assert_awaited_once()
+    assert atender.await_args is not None
+    assert isinstance(atender.await_args.args[1], PJUDBlockedError)
+    assert len(_listados(traza)) == 1
