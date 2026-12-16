@@ -11,6 +11,7 @@ from app.models.document import Document
 from app.models.lawyer import Lawyer
 from app.models.movement import Movement
 from app.models.sysgal_api_key import SysgalApiKey
+from app.models.sysgal_causa import SysgalCausa
 from app.services.storage_service import GCSStorageBackend
 
 
@@ -246,3 +247,284 @@ def test_document_url_requires_key_and_signs_only_registered_path(client, db, mo
     assert signed == [("resolucion.pdf", 300)]
     assert client.get(url, params={"ruta": "gs://bucket/otro.pdf"}, headers=_auth()).status_code == 404
     assert len(signed) == 1
+
+
+# ---------------------------------------------------------------------------
+# Feed for the Sysgal MCP (odd/tasks/feed-movimientos-sysgal.md, S1-S4)
+# ---------------------------------------------------------------------------
+
+MARK = "…[truncado]"
+
+
+def _movements(db):
+    return db.query(Movement).order_by(Movement.created_at, Movement.id).all()
+
+
+def _activation_cursor(db):
+    """The cursor Sysgal builds by hand: activation time with id 0."""
+    first = _movements(db)[0]
+    return _encode_cursor(first.created_at - timedelta(minutes=5), 0)
+
+
+def _second_case(db, rol="C-456-2026"):
+    lawyer = db.query(Lawyer).first()
+    court = db.query(Court).first()
+    case = Case(lawyer_id=lawyer.id, court_id=court.id, rol=rol, status="active")
+    db.add(case)
+    db.commit()
+    return case
+
+
+def _causa(db, sysgal_id, case_id, eliminada=False):
+    db.add(
+        SysgalCausa(
+            sysgal_id=sysgal_id,
+            rol="C-1-2026",
+            rol_norm="C-1-2026",
+            tribunal="Juzgado",
+            case_id=case_id,
+            eliminada=eliminada,
+        )
+    )
+    db.commit()
+
+
+def test_sysgal_causa_id_present_when_case_linked_and_null_otherwise(client, db):
+    _seed_key(db)
+    _seed(db)
+    early, late, _today = _movements(db)
+    _causa(db, 777, early.case_id)
+    other = _second_case(db)
+    _causa(db, 999, other.id, eliminada=True)  # deleted in Sysgal: not a link
+    db.add(
+        Movement(
+            case_id=other.id,
+            description="Otra causa sin vínculo",
+            movement_date=early.movement_date,
+            created_at=early.created_at + timedelta(seconds=1),
+        )
+    )
+    db.commit()
+
+    response = client.get(URL, headers=_auth())
+
+    assert response.status_code == 200
+    by_case = {
+        (item["causa_id"], item["sysgal_causa_id"]) for item in response.json()["items"]
+    }
+    assert by_case == {(early.case_id, 777), (other.id, None)}
+
+
+def test_texto_truncated_with_mark_and_null_without_text(client, db):
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    case_id = early.case_id
+    docs = {d.movement_id: d for d in db.query(Document).all()}
+    docs[early.id].texto = "a" * 25_000
+    docs[late.id].texto = ""  # scanned PDF: empty text
+    exact = Movement(
+        case_id=case_id,
+        description="Texto de largo exacto",
+        movement_date=early.movement_date,
+        created_at=early.created_at + timedelta(seconds=1),
+    )
+    joined = Movement(
+        case_id=case_id,
+        description="Dos documentos",
+        movement_date=early.movement_date,
+        created_at=early.created_at + timedelta(seconds=2),
+    )
+    pending = Movement(
+        case_id=case_id,
+        description="Documento no descargado",
+        movement_date=early.movement_date,
+        created_at=early.created_at + timedelta(seconds=3),
+    )
+    db.add_all([exact, joined, pending])
+    db.commit()
+    db.add_all(
+        [
+            Document(case_id=case_id, movement_id=exact.id, status="stored", texto="b" * 20_000),
+            Document(case_id=case_id, movement_id=joined.id, status="stored", texto="uno"),
+            Document(case_id=case_id, movement_id=joined.id, status="stored", texto="dos"),
+            Document(case_id=case_id, movement_id=pending.id, status="pending"),
+        ]
+    )
+    db.commit()
+
+    response = client.get(
+        URL,
+        params={"cursor": "actualizado", "desde": _activation_cursor(db)},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200
+    texts = {item["movimiento_id"]: item["texto"] for item in response.json()["items"]}
+    assert len(texts[early.id]) == 20_000
+    assert texts[early.id] == "a" * (20_000 - len(MARK)) + MARK
+    assert texts[exact.id] == "b" * 20_000
+    assert texts[joined.id] == "uno\n\ndos"
+    assert texts[late.id] is None
+    assert texts[pending.id] is None
+    assert texts[today.id] is None  # no document at all
+
+
+def test_actualizado_cursor_replays_item_once_when_its_text_arrives(client, db):
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    params = {"cursor": "actualizado", "desde": _activation_cursor(db)}
+
+    first = client.get(URL, params=params, headers=_auth())
+    assert first.status_code == 200
+    assert [i["movimiento_id"] for i in first.json()["items"]] == [
+        early.id, late.id, today.id
+    ]
+    assert all(i["texto"] is None for i in first.json()["items"])
+    cursor = first.json()["next_cursor"]
+
+    idle = client.get(URL, params={**params, "desde": cursor}, headers=_auth())
+    assert idle.json()["items"] == []
+
+    # The text of the early movement arrives after it was served.
+    doc = db.query(Document).filter(Document.movement_id == early.id).one()
+    doc.texto = "Texto extraído"
+    early.actualizado_at = today.created_at + timedelta(minutes=5)
+    db.commit()
+
+    replay = client.get(URL, params={**params, "desde": cursor}, headers=_auth())
+    assert replay.status_code == 200
+    assert replay.json()["total"] == 1
+    assert [(i["movimiento_id"], i["texto"]) for i in replay.json()["items"]] == [
+        (early.id, "Texto extraído")
+    ]
+    cursor = replay.json()["next_cursor"]
+    assert cursor
+
+    after = client.get(URL, params={**params, "desde": cursor}, headers=_auth())
+    assert after.status_code == 200
+    assert after.json()["total"] == 0
+    assert after.json()["items"] == []
+
+
+def test_actualizado_cursor_requires_desde_and_rejects_unknown_mode(client, db):
+    _seed_key(db)
+    _seed(db)
+    missing = client.get(URL, params={"cursor": "actualizado"}, headers=_auth())
+    assert missing.status_code == 422
+    assert missing.json()["detail"] == "cursor=actualizado requiere 'desde'"
+    assert client.get(
+        URL, params={"cursor": "otro", "desde": _activation_cursor(db)}, headers=_auth()
+    ).status_code == 422
+
+
+def test_without_cursor_param_text_updates_do_not_change_old_feed(client, db):
+    """PRESERVE: old clients keep the (created_at, id) item set and order."""
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    early.actualizado_at = today.created_at + timedelta(minutes=5)
+    db.commit()
+
+    daily = client.get(URL, headers=_auth())
+    assert daily.status_code == 200
+    assert [i["movimiento_id"] for i in daily.json()["items"]] == [late.id, early.id]
+    assert daily.json()["next_cursor"] == _encode_cursor(late.created_at, late.id)
+
+    resumed = client.get(
+        URL, params={"desde": _encode_cursor(early.created_at, early.id)}, headers=_auth()
+    )
+    assert resumed.status_code == 200
+    assert [i["movimiento_id"] for i in resumed.json()["items"]] == [late.id, today.id]
+    assert resumed.json()["next_cursor"] == _encode_cursor(today.created_at, today.id)
+
+
+def test_page_holds_up_to_200_items(client, db):
+    _seed_key(db)
+    _seed(db)
+    early = _movements(db)[0]
+    db.add_all(
+        Movement(
+            case_id=early.case_id,
+            description=f"Movimiento {n}",
+            movement_date=early.movement_date,
+            created_at=early.created_at + timedelta(seconds=n),
+        )
+        for n in range(1, 201)
+    )
+    db.commit()
+    params = {"cursor": "actualizado", "desde": _activation_cursor(db), "per_page": 200}
+
+    response = client.get(URL, params=params, headers=_auth())
+
+    assert response.status_code == 200
+    assert response.json()["per_page"] == 200
+    assert response.json()["total"] == 203
+    assert len(response.json()["items"]) == 200
+    assert response.json()["has_more"] is True
+    rest = client.get(
+        URL, params={**params, "desde": response.json()["next_cursor"]}, headers=_auth()
+    )
+    assert len(rest.json()["items"]) == 3
+    assert client.get(URL, params={**params, "per_page": 1001}, headers=_auth()).status_code == 422
+
+
+def test_actualizado_cursor_still_requires_api_key(client, db):
+    """PRESERVE: X-API-Key is still required with the new parameter."""
+    _seed_key(db)
+    _seed(db)
+    params = {"cursor": "actualizado", "desde": _activation_cursor(db)}
+    assert client.get(URL, params=params).status_code == 401
+    assert client.get(URL, params=params, headers={"X-API-Key": "mala"}).status_code == 401
+
+
+def _count_selects(client, params):
+    from sqlalchemy import event
+
+    from tests.conftest import engine
+
+    count = {"n": 0}
+
+    def listener(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            count["n"] += 1
+
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        response = client.get(URL, params=params, headers=_auth())
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+    assert response.status_code == 200
+    return count["n"], len(response.json()["items"])
+
+
+def _add_linked_movements(db, n, offset):
+    early = _movements(db)[0]
+    for i in range(n):
+        case = _second_case(db, rol=f"C-{offset + i}-2026")
+        _causa(db, 5000 + offset + i, case.id)
+        movement = Movement(
+            case_id=case.id,
+            description="Con texto",
+            movement_date=early.movement_date,
+            created_at=early.created_at + timedelta(seconds=offset + i + 1),
+        )
+        db.add(movement)
+        db.commit()
+        db.add(Document(case_id=case.id, movement_id=movement.id, status="stored", texto="t"))
+        db.commit()
+
+
+def test_select_count_is_bounded_per_page(client, db):
+    _seed_key(db)
+    _seed(db)
+    _add_linked_movements(db, 2, offset=0)
+    params = {"cursor": "actualizado", "desde": _activation_cursor(db), "per_page": 200}
+    small_queries, small_items = _count_selects(client, params)
+
+    _add_linked_movements(db, 15, offset=100)
+    large_queries, large_items = _count_selects(client, params)
+
+    assert large_items == small_items + 15
+    assert large_queries == small_queries

@@ -34,6 +34,24 @@ class Movement(Base):
     # Timestamps
     movement_date = Column(DateTime, nullable=False)  # Fecha del movimiento
     created_at = Column(DateTime, default=datetime.utcnow, index=True)  # When detected
+    # Last time the movement's DERIVED content changed (today: its document text
+    # arrived; later also its AI summary). NULL until then. The Sysgal feed's
+    # opt-in ``cursor=actualizado`` orders by coalesce(actualizado_at, created_at),
+    # so the item reappears once per change (migration 109). Set it only through
+    # ``mark_movement_content_updated``.
+    actualizado_at = Column(DateTime, nullable=True, index=True)
     
     # Relationships
     case = relationship("Case", back_populates="movements")
+
+
+def mark_movement_content_updated(db, movement_id: int) -> None:
+    """Record that a movement's derived content (text, summary...) changed.
+
+    Moves ``Movement.actualizado_at`` to now (naive UTC) so the Sysgal feed
+    (``cursor=actualizado``) serves the movement once more. Does not commit:
+    the caller owns the transaction.
+    """
+    db.query(Movement).filter(Movement.id == movement_id).update(
+        {Movement.actualizado_at: datetime.utcnow()}, synchronize_session=False
+    )
