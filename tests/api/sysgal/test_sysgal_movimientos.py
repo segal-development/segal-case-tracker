@@ -275,7 +275,7 @@ def _second_case(db, rol="C-456-2026", procedure=None):
     return case
 
 
-def _causa(db, sysgal_id, case_id, eliminada=False):
+def _causa(db, sysgal_id, case_id, eliminada=False, rut_cliente=None):
     db.add(
         SysgalCausa(
             sysgal_id=sysgal_id,
@@ -284,6 +284,7 @@ def _causa(db, sysgal_id, case_id, eliminada=False):
             tribunal="Juzgado",
             case_id=case_id,
             eliminada=eliminada,
+            rut_cliente=rut_cliente,
         )
     )
     db.commit()
@@ -644,7 +645,7 @@ def test_unlinked_cuaderno_inherits_sysgal_causa_id_of_its_linked_sibling(client
     _seed(db)
     early, _late, _today = _movements(db)
     principal = db.get(Case, early.case_id)
-    _causa(db, 777, principal.id)
+    _causa(db, 777, principal.id, rut_cliente="187654321")
     # same ROL, same (first) court, another cuaderno (uq_cases_identity keys on procedure)
     cuaderno = _second_case(db, rol=principal.rol, procedure="Apremio")
     _ddo(db, cuaderno.id, "18.765.432-1")  # same client as the linked principal
@@ -700,6 +701,30 @@ def test_unlinked_cuaderno_with_another_client_rut_stays_null(client, db):
     db.add(
         Movement(
             case_id=cuaderno.id, description="Otro cliente, mismo ROL",
+            movement_date=early.movement_date, created_at=early.created_at + timedelta(seconds=1),
+        )
+    )
+    db.commit()
+
+    response = client.get(URL, headers=_auth())
+
+    by_case = {(i["causa_id"], i["sysgal_causa_id"]) for i in response.json()["items"]}
+    assert (cuaderno.id, None) in by_case
+
+
+def test_cuaderno_not_linked_when_sysgal_causa_rut_differs_even_if_case_ruts_match(client, db):
+    """Sysgal 17/12, C-1325-2022: both CASE cuadernos share a client RUT, but Sysgal's causa has
+    another RUT -> the unlinked cuaderno must stay null (compare against Sysgal's causa)."""
+    _seed_key(db)
+    _seed(db)
+    early, _late, _today = _movements(db)
+    principal = db.get(Case, early.case_id)
+    _causa(db, 777, principal.id, rut_cliente="124797330")
+    cuaderno = _second_case(db, rol=principal.rol, procedure="Apremio")
+    _ddo(db, cuaderno.id, "18.765.432-1")  # same RUT as the principal in CASE
+    db.add(
+        Movement(
+            case_id=cuaderno.id, description="Mismo RUT en CASE, otro en Sysgal",
             movement_date=early.movement_date, created_at=early.created_at + timedelta(seconds=1),
         )
     )
