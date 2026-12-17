@@ -201,6 +201,13 @@ def _sysgal_causa_ids_by_case(db: Session, case_ids: list[int]) -> dict[int, int
 
     Causas deleted in Sysgal are not a link. When several live causas point at
     the same case, the lowest ``sysgal_id`` wins so the answer is stable.
+
+    Sysgal links ONE ``Case`` per causa, but a causa can have several cuadernos
+    (same ROL and court, another ``Case`` row). An unlinked case takes the causa
+    of its linked siblings when they all point at the same one AND the client RUT
+    of the case equals the linked sibling's (Sysgal rejected an inheritance with a
+    different RUT, 17/12); otherwise null (no guessing). A few extra queries per
+    page at most, only when unlinked cases are present.
     """
     if not case_ids:
         return {}
@@ -212,6 +219,32 @@ def _sysgal_causa_ids_by_case(db: Session, case_ids: list[int]) -> dict[int, int
         .all()
     ):
         result.setdefault(case_id, sysgal_id)
+
+    sin_vinculo = [cid for cid in case_ids if cid not in result]
+    if not sin_vinculo:
+        return result
+    identidad = {
+        cid: (rol, court_id)
+        for cid, rol, court_id in db.query(Case.id, Case.rol, Case.court_id).filter(Case.id.in_(sin_vinculo))
+    }
+    roles = {rol for rol, _court in identidad.values()}
+    hermanos: dict[tuple, list[tuple[int, int]]] = {}
+    for sib_id, rol, court_id, sysgal_id in (
+        db.query(Case.id, Case.rol, Case.court_id, SysgalCausa.sysgal_id)
+        .join(SysgalCausa, SysgalCausa.case_id == Case.id)
+        .filter(Case.rol.in_(roles), SysgalCausa.eliminada.is_(False))
+    ):
+        hermanos.setdefault((rol, court_id), []).append((sib_id, sysgal_id))
+    if not hermanos:
+        return result
+    sib_ids = [sib for pares in hermanos.values() for sib, _s in pares]
+    ruts = _client_ruts_by_case(db, sin_vinculo + sib_ids)
+    for cid, ident in identidad.items():
+        pares = hermanos.get(ident, [])
+        causas = {sysgal_id for _sib, sysgal_id in pares}
+        rut_propio = ruts.get(cid)
+        if len(causas) == 1 and rut_propio and all(ruts.get(sib) == rut_propio for sib, _s in pares):
+            result[cid] = next(iter(causas))
     return result
 
 
