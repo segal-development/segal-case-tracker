@@ -266,10 +266,10 @@ def _activation_cursor(db):
     return _encode_cursor(first.created_at - timedelta(minutes=5), 0)
 
 
-def _second_case(db, rol="C-456-2026"):
+def _second_case(db, rol="C-456-2026", procedure=None):
     lawyer = db.query(Lawyer).first()
     court = db.query(Court).first()
-    case = Case(lawyer_id=lawyer.id, court_id=court.id, rol=rol, status="active")
+    case = Case(lawyer_id=lawyer.id, court_id=court.id, rol=rol, status="active", procedure=procedure)
     db.add(case)
     db.commit()
     return case
@@ -629,3 +629,84 @@ def test_default_feed_keeps_historial_rows_with_the_field(client, db):
     assert [(i["movimiento_id"], i["es_historial"]) for i in response.json()["items"]] == [
         (late.id, True), (early.id, False)
     ]
+
+
+def _ddo(db, case_id, rut):
+    db.add(CaseLitigante(case_id=case_id, participante="DDO.", rut=rut, persona_type="NATURAL",
+                         nombre="CLIENTE", natural_key=f"ddo-{case_id}-{rut}"))
+    db.commit()
+
+
+def test_unlinked_cuaderno_inherits_sysgal_causa_id_of_its_linked_sibling(client, db):
+    """A second cuaderno (same ROL, same court, another Case row) of a linked causa carries the
+    sibling's sysgal_causa_id: Sysgal links one Case per causa (17/12, three such causas)."""
+    _seed_key(db)
+    _seed(db)
+    early, _late, _today = _movements(db)
+    principal = db.get(Case, early.case_id)
+    _causa(db, 777, principal.id)
+    # same ROL, same (first) court, another cuaderno (uq_cases_identity keys on procedure)
+    cuaderno = _second_case(db, rol=principal.rol, procedure="Apremio")
+    _ddo(db, cuaderno.id, "18.765.432-1")  # same client as the linked principal
+    db.add(
+        Movement(
+            case_id=cuaderno.id, description="Movimiento del otro cuaderno",
+            movement_date=early.movement_date, created_at=early.created_at + timedelta(seconds=1),
+        )
+    )
+    db.commit()
+
+    response = client.get(URL, headers=_auth())
+
+    by_case = {(i["causa_id"], i["sysgal_causa_id"]) for i in response.json()["items"]}
+    assert (cuaderno.id, 777) in by_case
+
+
+def test_unlinked_case_with_ambiguous_or_no_linked_sibling_stays_null(client, db):
+    """PRESERVE: no guessing. Two linked siblings with different causas, or none, gives null."""
+    _seed_key(db)
+    _seed(db)
+    early, _late, _today = _movements(db)
+    principal = db.get(Case, early.case_id)
+    otro = _second_case(db, rol=principal.rol, procedure="Apremio")
+    _causa(db, 777, principal.id)
+    _causa(db, 778, otro.id)
+    tercero = _second_case(db, rol=principal.rol, procedure="Tercería")
+    solo = _second_case(db, rol="C-999-2026")
+    for case in (tercero, solo):
+        db.add(
+            Movement(
+                case_id=case.id, description=f"Sin vínculo {case.id}",
+                movement_date=early.movement_date, created_at=early.created_at + timedelta(seconds=2),
+            )
+        )
+    db.commit()
+
+    response = client.get(URL, headers=_auth())
+
+    by_case = {(i["causa_id"], i["sysgal_causa_id"]) for i in response.json()["items"]}
+    assert (tercero.id, None) in by_case and (solo.id, None) in by_case
+
+
+def test_unlinked_cuaderno_with_another_client_rut_stays_null(client, db):
+    """Sysgal 17/12: C-1325-2022 has a linked sibling but another client RUT -> do not link."""
+    _seed_key(db)
+    _seed(db)
+    early, _late, _today = _movements(db)
+    principal = db.get(Case, early.case_id)
+    _causa(db, 777, principal.id)
+    cuaderno = _second_case(db, rol=principal.rol, procedure="Apremio")
+    _ddo(db, cuaderno.id, "11.111.111-1")
+    db.add(
+        Movement(
+            case_id=cuaderno.id, description="Otro cliente, mismo ROL",
+            movement_date=early.movement_date, created_at=early.created_at + timedelta(seconds=1),
+        )
+    )
+    db.commit()
+
+    response = client.get(URL, headers=_auth())
+
+    by_case = {(i["causa_id"], i["sysgal_causa_id"]) for i in response.json()["items"]}
+    assert (cuaderno.id, None) in by_case
+
