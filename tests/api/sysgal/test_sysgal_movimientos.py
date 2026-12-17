@@ -573,5 +573,59 @@ def test_default_feed_unchanged_except_new_resumen_field(client, db):
     assert response.status_code == 200
     items = response.json()["items"]
     assert [i["movimiento_id"] for i in items] == [late.id, early.id]
-    assert all(set(i) == _T1_ITEM_KEYS | {"resumen"} for i in items)
+    assert all(set(i) == _T1_ITEM_KEYS | {"resumen", "es_historial"} for i in items)
     assert [i["resumen"] for i in items] == [late.resumen, None]
+
+
+# --- S8: history is not delivered as new movements -----------------------------
+
+
+def test_actualizado_cursor_excludes_historial_and_cursor_still_advances(client, db):
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    late.es_historial = True
+    db.commit()
+    params = {"cursor": "actualizado", "desde": _activation_cursor(db)}
+
+    first = client.get(URL, params=params, headers=_auth())
+
+    assert first.status_code == 200
+    body = first.json()
+    assert body["total"] == 2
+    assert [(i["movimiento_id"], i["es_historial"]) for i in body["items"]] == [
+        (early.id, False), (today.id, False)
+    ]
+    assert body["next_cursor"] == _encode_cursor(today.created_at, today.id)
+
+    # A historial row stored after the cursor never shows up, not even in the count.
+    db.add(
+        Movement(
+            case_id=early.case_id,
+            description="Historia de una causa recién incorporada",
+            movement_date=early.movement_date,
+            created_at=today.created_at + timedelta(minutes=1),
+            es_historial=True,
+        )
+    )
+    db.commit()
+    idle = client.get(URL, params={**params, "desde": body["next_cursor"]}, headers=_auth())
+    assert idle.status_code == 200
+    assert idle.json()["total"] == 0
+    assert idle.json()["items"] == []
+
+
+def test_default_feed_keeps_historial_rows_with_the_field(client, db):
+    _seed_key(db)
+    _seed(db)
+    early, late, _today = _movements(db)
+    late.es_historial = True
+    db.commit()
+
+    response = client.get(URL, headers=_auth())
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+    assert [(i["movimiento_id"], i["es_historial"]) for i in response.json()["items"]] == [
+        (late.id, True), (early.id, False)
+    ]

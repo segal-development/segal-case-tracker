@@ -1,7 +1,7 @@
 """Movement model - Case movements/actuaciones."""
 
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text
+from sqlalchemy import Boolean, Column, Integer, String, DateTime, ForeignKey, Text, false
 
 from sqlalchemy.orm import relationship
 
@@ -44,6 +44,11 @@ class Movement(Base):
     # NULL when not computed: movements stored before ``sysgal_feed_desde`` or with the
     # setting unset. Prefix-only on insert, recomputed when the document text arrives.
     resumen = Column(Text, nullable=True)
+    # S8.1: inserted while loading the case's HISTORY (its first load, or the silent
+    # initial load), not detected as new. Set once at insert by
+    # ``SyncService._upsert_movement``; the Sysgal feed's ``cursor=actualizado``
+    # excludes these rows (migration 111).
+    es_historial = Column(Boolean, nullable=False, default=False, server_default=false())
     
     # Relationships
     case = relationship("Case", back_populates="movements")
