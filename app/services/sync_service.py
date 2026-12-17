@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 # A description that is just a dd/mm/yyyy date means the columns shifted.
 _DATE_ONLY = re.compile(r"^\s*\d{2}/\d{2}/\d{4}\s*$")
+# S8.4 (odd/tasks/feed-movimientos-sysgal.md): a movement first seen now but dated more than
+# this many days before detection is history, not news, for the Sysgal feed.
+HISTORIAL_DIAS = 30
 
 # Maximum concurrent case detail fetches
 MAX_CONCURRENT_FETCHES = 3
@@ -1782,7 +1785,8 @@ class SyncService:
             movement_date=movement_date,
             created_at=created_at,
             resumen=self._resumen_inicial(scraped, created_at),
-            es_historial=es_historial,
+            # S8.4: first seen now but dated over HISTORIAL_DIAS before detection is history too.
+            es_historial=es_historial or movement_date < created_at - timedelta(days=HISTORIAL_DIAS),
         )
         self.db.add(movement)
         self.db.flush()
