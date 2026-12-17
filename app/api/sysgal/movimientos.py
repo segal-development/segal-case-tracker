@@ -204,10 +204,10 @@ def _sysgal_causa_ids_by_case(db: Session, case_ids: list[int]) -> dict[int, int
 
     Sysgal links ONE ``Case`` per causa, but a causa can have several cuadernos
     (same ROL and court, another ``Case`` row). An unlinked case takes the causa
-    of its linked siblings when they all point at the same one AND the client RUT
-    of the case equals the linked sibling's (Sysgal rejected an inheritance with a
-    different RUT, 17/12); otherwise null (no guessing). A few extra queries per
-    page at most, only when unlinked cases are present.
+    of its linked siblings when they all point at the same one AND the case's client
+    RUT equals that Sysgal causa's own ``rut_cliente`` (Sysgal rejected C-1325-2022,
+    whose CASE cuadernos share a RUT that differs from Sysgal's, 17/12); otherwise
+    null (no guessing). A few extra queries per page, only when unlinked cases exist.
     """
     if not case_ids:
         return {}
@@ -228,23 +228,24 @@ def _sysgal_causa_ids_by_case(db: Session, case_ids: list[int]) -> dict[int, int
         for cid, rol, court_id in db.query(Case.id, Case.rol, Case.court_id).filter(Case.id.in_(sin_vinculo))
     }
     roles = {rol for rol, _court in identidad.values()}
-    hermanos: dict[tuple, list[tuple[int, int]]] = {}
-    for sib_id, rol, court_id, sysgal_id in (
-        db.query(Case.id, Case.rol, Case.court_id, SysgalCausa.sysgal_id)
+    causas_por_identidad: dict[tuple, dict[int, Optional[str]]] = {}
+    for rol, court_id, sysgal_id, rut_sysgal in (
+        db.query(Case.rol, Case.court_id, SysgalCausa.sysgal_id, SysgalCausa.rut_cliente)
         .join(SysgalCausa, SysgalCausa.case_id == Case.id)
         .filter(Case.rol.in_(roles), SysgalCausa.eliminada.is_(False))
     ):
-        hermanos.setdefault((rol, court_id), []).append((sib_id, sysgal_id))
-    if not hermanos:
+        rut = normalize_rut(rut_sysgal) if rut_sysgal else None
+        causas_por_identidad.setdefault((rol, court_id), {})[sysgal_id] = rut
+    if not causas_por_identidad:
         return result
-    sib_ids = [sib for pares in hermanos.values() for sib, _s in pares]
-    ruts = _client_ruts_by_case(db, sin_vinculo + sib_ids)
+    ruts = _client_ruts_by_case(db, sin_vinculo)
     for cid, ident in identidad.items():
-        pares = hermanos.get(ident, [])
-        causas = {sysgal_id for _sib, sysgal_id in pares}
+        causas = causas_por_identidad.get(ident, {})
         rut_propio = ruts.get(cid)
-        if len(causas) == 1 and rut_propio and all(ruts.get(sib) == rut_propio for sib, _s in pares):
-            result[cid] = next(iter(causas))
+        if len(causas) == 1 and rut_propio:
+            sysgal_id, rut_sysgal = next(iter(causas.items()))
+            if rut_sysgal == rut_propio:
+                result[cid] = sysgal_id
     return result
 
 
