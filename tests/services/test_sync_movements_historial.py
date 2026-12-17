@@ -66,3 +66,40 @@ def test_silent_load_is_historial_even_when_the_case_has_movements(db):
 
     assert new_count == 1
     assert _flags(db) == {"1": True, "2": False, "3": True}
+
+
+# S8.4: a movement first seen now but dated more than 30 days before detection is history too.
+def _scraped_on(folio, fecha):
+    return ScrapedMovement(
+        folio=folio,
+        fecha=fecha.strftime("%d/%m/%Y"),
+        tipo_tramite="Resolución",
+        descripcion=f"Movimiento {folio}",
+        etapa="Discusión",
+    )
+
+
+def test_late_appearing_movement_older_than_30_days_is_historial(db):
+    from datetime import datetime, timedelta
+
+    case = _case(db)
+    SyncService(db).sync_movements(case.id, [_scraped("1")])
+    viejo = datetime.utcnow() - timedelta(days=45)
+
+    new_count, _ = SyncService(db).sync_movements(case.id, [_scraped("1"), _scraped_on("2", viejo)])
+
+    assert new_count == 1
+    assert _flags(db)["2"] is True
+
+
+def test_new_movement_within_30_days_is_not_historial(db):
+    """PRESERVE: a recent new movement (here 29 days old) still reaches the Sysgal feed."""
+    from datetime import datetime, timedelta
+
+    case = _case(db)
+    SyncService(db).sync_movements(case.id, [_scraped("1")])
+    reciente = datetime.utcnow() - timedelta(days=29)
+
+    SyncService(db).sync_movements(case.id, [_scraped("1"), _scraped_on("2", reciente)])
+
+    assert _flags(db)["2"] is False
