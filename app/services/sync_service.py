@@ -1361,6 +1361,10 @@ class SyncService:
         }
         if loaded is not None:
             loaded.extend(existing_movements.values())
+        # S8.1: every row inserted now is the case's history, not a new movement,
+        # when the case had nothing stored (its first load) or on the silent
+        # initial load. Read from the map above: no extra query.
+        es_historial = silent or not existing_movements
 
         # One service for every movement of this call (it used to be a new one
         # per movement). Emails accumulate in it; if we own it, it is flushed
@@ -1371,7 +1375,8 @@ class SyncService:
         svc = notification_svc
         for scraped in scraped_movements:
             movement, is_new = self._upsert_movement(
-                case_id, scraped, existing_by_key=existing_movements
+                case_id, scraped, existing_by_key=existing_movements,
+                es_historial=es_historial,
             )
             if movement is None:
                 continue
@@ -1718,9 +1723,13 @@ class SyncService:
         case_id: int,
         scraped: ScrapedMovement,
         existing_by_key: Optional[dict] = None,
+        es_historial: bool = False,
     ) -> Tuple[Optional[Movement], bool]:
         """
         Insert movement if it doesn't exist.
+
+        ``es_historial`` is stored on an INSERTED row only (S8.1, decided by
+        ``sync_movements``); an existing or healed row keeps its flag.
 
         When ``existing_by_key`` (a {(folio, description): Movement} map prefetched
         by the caller) is provided, the existence check is an in-memory lookup
@@ -1773,6 +1782,7 @@ class SyncService:
             movement_date=movement_date,
             created_at=created_at,
             resumen=self._resumen_inicial(scraped, created_at),
+            es_historial=es_historial,
         )
         self.db.add(movement)
         self.db.flush()

@@ -49,6 +49,7 @@ class SysgalMovimientoItem(BaseModel):
     sysgal_causa_id: Optional[int] = None
     texto: Optional[str] = None
     resumen: Optional[str] = None
+    es_historial: bool = False
 
 
 class SysgalMovimientosResponse(BaseModel):
@@ -242,7 +243,8 @@ def list_previous_day_movements(
         None,
         description=(
             "Opcional. 'actualizado' ordena por (coalesce(actualizado_at, created_at), id): "
-            "un movimiento reaparece una vez cuando llega su texto. Requiere 'desde'."
+            "un movimiento reaparece una vez cuando llega su texto. Excluye el historial "
+            "de una causa (es_historial). Requiere 'desde'."
         ),
     ),
     page: int = Query(1, ge=1, description="Página solicitada"),
@@ -264,8 +266,10 @@ def list_previous_day_movements(
 
     With ``cursor=actualizado`` the position is
     ``(coalesce(actualizado_at, created_at), id)`` instead, so a movement whose
-    text arrives after it was served appears once more. Clients that do not
-    send ``cursor`` keep the ``(created_at, id)`` contract unchanged.
+    text arrives after it was served appears once more. That mode also
+    excludes ``es_historial`` rows (a case's history, S8.2) in SQL, so the
+    count and the cursor only see new movements. Clients that do not send
+    ``cursor`` keep the ``(created_at, id)`` contract unchanged.
     """
     base_query = db.query(Movement, Case).join(Case, Case.id == Movement.case_id)
     target = None
@@ -278,10 +282,11 @@ def list_previous_day_movements(
             )
         cursor_at, cursor_id = _decode_cursor(desde)
         base_query = base_query.filter(
+            Movement.es_historial.is_(False),
             or_(
                 position > cursor_at,
                 and_(position == cursor_at, Movement.id > cursor_id),
-            )
+            ),
         )
         ordering = (position.asc(), Movement.id.asc())
     elif desde:
@@ -349,6 +354,7 @@ def list_previous_day_movements(
                 sysgal_causa_id=sysgal_causa_ids.get(case.id),
                 texto=_movement_text(movement_documents),
                 resumen=movement.resumen,
+                es_historial=bool(movement.es_historial),
             )
         )
 

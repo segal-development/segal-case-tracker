@@ -25,6 +25,8 @@ Read-only, pull (Sysgal's cron, every 10 min). Auth: `X-API-Key` (same key as th
   `texto: null` **appears once more** when its text arrives (with the new `texto` and `resumen`).
   A movement whose text was already there when first read appears only once. A one-off
   recomputation of `resumen` (see below) also brings the changed movements back once.
+  This mode **excludes a case's history** (`es_historial: true`, below): only movements detected
+  as new are served, and `total` and `next_cursor` count only those.
 
 ### How Sysgal starts and resumes
 
@@ -53,7 +55,8 @@ items after `desde`.
    "caratulado": "BANCO/CLIENTE", "rut_cliente": "18765432-1",
    "documento_url": "https://...", "documento_ruta": "gs://...",
    "sysgal_causa_id": 102, "texto": "PODER JUDICIAL ... ",
-   "resumen": "Resolución — Téngase presente (folio 12, etapa Discusión)\nTéngase presente el patrocinio y poder conferido."}]}
+   "resumen": "Resolución — Téngase presente (folio 12, etapa Discusión)\nTéngase presente el patrocinio y poder conferido.",
+   "es_historial": false}]}
 ```
 
 New fields (present in every mode):
@@ -82,6 +85,13 @@ New fields (present in every mode):
   unset nothing is computed. CASE can recompute a date range with
   `scripts/recalcular_resumenes.py --desde AAAA-MM-DD --hasta AAAA-MM-DD [--aplicar]` (dry run
   by default).
+- `es_historial`: `true` when CASE stored the movement while loading the case's **history**, not
+  because it detected it as new. That happens on the case's first load in CASE (it had no
+  movements yet, e.g. a causa newly incorporated from Sysgal) and on the silent initial load. Set
+  once, when the movement is stored. `cursor=actualizado` never serves these rows, so there it is
+  always `false`. The other modes still list them, with `es_historial: true`. Movements stored
+  before this field existed are `false`, except those created from the `sysgal_feed_desde`
+  activation onward in a case whose first movement is also from then on (marked `true`).
 
 `movimiento_id` is stable and unique: it is the idempotency key. Times are naive UTC (as before).
 `documento_ruta` can be turned into a temporary URL with `GET /api/sysgal/v1/documentos/url?ruta=`.
