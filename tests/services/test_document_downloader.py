@@ -941,15 +941,14 @@ class TestMovementResumenOnTextArrival:
         movement, doc = _seed_movement_with_pending_doc(db)
         movement.procedure = "Escrito"
         movement.folio = "4"
-        movement.resumen = "Escrito — Resolución (folio 4)\n(sin texto del documento)"
         db.commit()
         _feed_desde(db, "2026-11-30")
 
         await _download(db, doc)
 
         db.refresh(movement)
+        # S9.1: content only (S9.3: it was null before the text arrived).
         assert movement.resumen == (
-            "Escrito — Resolución (folio 4)\n"
             "En lo principal: Téngase presente;\n"
             "Primer otrosí: Acompaña documento"
         )
@@ -987,15 +986,63 @@ class TestMovementResumenOnTextArrival:
         assert movement.actualizado_at is None
 
     @pytest.mark.asyncio
-    async def test_empty_text_keeps_prefix_only_resumen(self, db, monkeypatch, _feed_desde):
+    async def test_empty_text_leaves_null_resumen_and_does_not_reemit(
+        self, db, monkeypatch, _feed_desde
+    ):
         monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: "")
         movement, doc = _seed_movement_with_pending_doc(db)
-        movement.resumen = "Resolución\n(sin texto del documento)"
+        _feed_desde(db, "2026-11-30")
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert movement.resumen is None
+        assert movement.actualizado_at is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "texto, stored",
+        [
+            # S9.3: a text with neither a sumilla nor an operative part keeps the null resumen.
+            ("CERTIFICADO\nRegistro de audiencia sin observaciones.\n", None),
+            # The same content arriving again (e.g. an annex) leaves the resumen as it was.
+            (
+                _ESCRITO_FICTICIO,
+                "En lo principal: Téngase presente;\nPrimer otrosí: Acompaña documento",
+            ),
+        ],
+    )
+    async def test_unchanged_resumen_is_not_reemitted(
+        self, db, monkeypatch, _feed_desde, texto, stored
+    ):
+        monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: texto)
+        movement, doc = _seed_movement_with_pending_doc(db)
+        movement.resumen = stored
         db.commit()
         _feed_desde(db, "2026-11-30")
 
         await _download(db, doc)
 
         db.refresh(movement)
-        assert movement.resumen == "Resolución\n(sin texto del documento)"
+        assert doc.texto == texto
+        assert movement.resumen == stored
         assert movement.actualizado_at is None
+
+    @pytest.mark.asyncio
+    async def test_stale_resumen_without_content_becomes_null_and_is_reemitted(
+        self, db, monkeypatch, _feed_desde
+    ):
+        monkeypatch.setattr(
+            "app.services.pdf_text.extraer_texto_pdf",
+            lambda _b: "CERTIFICADO\nRegistro de audiencia sin observaciones.\n",
+        )
+        movement, doc = _seed_movement_with_pending_doc(db)
+        movement.resumen = "Resolución\n(sin texto del documento)"  # S7 format
+        db.commit()
+        _feed_desde(db, "2026-11-30")
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert movement.resumen is None
+        assert movement.actualizado_at is not None

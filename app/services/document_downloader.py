@@ -179,38 +179,38 @@ def _mark_movement_text_available(db, doc: Document) -> None:
     derived content changed, so the Sysgal feed serves it once more.
 
     S7.5: when the movement was stored after ``sysgal_feed_desde``, its
-    ``resumen`` is recomputed with the text first, then the movement is marked.
+    ``resumen`` is recomputed with the text first. S9.3: with the feed active the
+    movement is marked only when its resumen changed, so a text that yields the
+    same resumen (e.g. still null) does not re-emit it.
     """
     movement_id = getattr(doc, "movement_id", None)
     if not doc.texto or movement_id is None:
         return
     from app.models.movement import Movement, mark_movement_content_updated
     from app.services import app_settings
+    from app.services.resumen_movimiento import corresponde_resumen
 
     # S5: with the feed active, a movement stored before the activation is not news for
     # Sysgal; its late text must not bring it into the feed (it would arrive without resumen).
     desde = app_settings.sysgal_feed_desde(db)
     if desde is not None:
         movement = db.get(Movement, movement_id)
-        if movement is None or movement.created_at < desde:
+        if movement is None or not corresponde_resumen(movement.created_at, desde):
             return
-    _recompute_movement_resumen(db, doc, movement_id)
+        if not _recompute_movement_resumen(db, doc, movement):
+            return
     mark_movement_content_updated(db, movement_id)
 
 
-def _recompute_movement_resumen(db, doc: Document, movement_id: int) -> None:
-    """Rebuild the movement's rule-based summary from its documents' text (S7)."""
-    from app.models.document import Document as DocumentModel
-    from app.models.movement import Movement
-    from app.services import app_settings
-    from app.services.resumen_movimiento import corresponde_resumen, resumir
+def _recompute_movement_resumen(db, doc: Document, movement) -> bool:
+    """Rebuild the movement's rule-based summary from its documents' text (S7, S9).
 
-    desde = app_settings.sysgal_feed_desde(db)
-    if desde is None:
-        return
-    movement = db.get(Movement, movement_id)
-    if movement is None or not corresponde_resumen(movement.created_at, desde):
-        return
+    Returns whether the stored value changed.
+    """
+    from app.models.document import Document as DocumentModel
+    from app.services.resumen_movimiento import resumir
+
+    movement_id = movement.id
     # Same order as the feed's ``texto``: the movement's documents by id, so the
     # main document's sumilla wins over an annex that arrives later.
     others = (
@@ -226,10 +226,14 @@ def _recompute_movement_resumen(db, doc: Document, movement_id: int) -> None:
     texts = [
         d.texto for d in sorted([*others, doc], key=lambda d: d.id) if d.texto and d.texto.strip()
     ]
-    movement.resumen = resumir(
+    nuevo = resumir(
         movement.procedure, movement.description, movement.folio, movement.stage,
         "\n\n".join(texts) or None,
     )
+    if nuevo == movement.resumen:
+        return False
+    movement.resumen = nuevo
+    return True
 
 
 def _mark_failed_after_error(db, doc: "Document", doc_id) -> None:

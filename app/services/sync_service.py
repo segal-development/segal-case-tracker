@@ -1784,7 +1784,8 @@ class SyncService:
             description=scraped.descripcion,
             movement_date=movement_date,
             created_at=created_at,
-            resumen=self._resumen_inicial(scraped, created_at),
+            # S9.3: no resumen at insert (NULL): it is built from the document text,
+            # which the downloader stores later (_mark_movement_text_available).
             # S8.4: first seen now but dated over HISTORIAL_DIAS before detection is history too.
             es_historial=es_historial or movement_date < created_at - timedelta(days=HISTORIAL_DIAS),
         )
@@ -1796,22 +1797,6 @@ class SyncService:
             existing_by_key[key] = movement
         return movement, True
     
-    def _resumen_inicial(self, scraped: ScrapedMovement, created_at: datetime) -> Optional[str]:
-        """S7.5: prefix-only Sysgal summary of a movement being inserted, or None.
-
-        Only after the ``sysgal_feed_desde`` activation. The setting comes from a
-        short process cache and the summary is built in memory, so the insert
-        costs no extra round-trip. The document text arrives later (downloader).
-        """
-        from app.services import app_settings
-        from app.services.resumen_movimiento import corresponde_resumen, resumir
-
-        if not corresponde_resumen(created_at, app_settings.sysgal_feed_desde(self.db)):
-            return None
-        return resumir(
-            scraped.tipo_tramite, scraped.descripcion, scraped.folio, scraped.etapa, None
-        )
-
     def _find_repaired_movement(
         self,
         case_id: int,

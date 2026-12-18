@@ -1,10 +1,11 @@
-"""(Re)compute ``movements.resumen`` (S7, rule-based Sysgal summary) for a date range.
+"""(Re)compute ``movements.resumen`` (S7/S9, rule-based Sysgal summary) for a date range.
 
 One-off command. The range is by detection date (``created_at``), in Chilean calendar
 days, both ends inclusive. By default it is a DRY RUN: it reports how many summaries
-would change and writes NOTHING (it never commits). With ``--aplicar`` it writes only
-the changed rows and marks each one updated (``mark_movement_content_updated``) so the
-Sysgal feed (``cursor=actualizado``) serves it once more. Idempotent.
+would change, how many become null (no document content, S9.3) and how many gain a
+"Plazo: ..." line (S9.2), and writes NOTHING (it never commits). With ``--aplicar`` it
+writes only the changed rows and marks each one updated (``mark_movement_content_updated``)
+so the Sysgal feed (``cursor=actualizado``) serves it once more (S9.4). Idempotent.
 
 It does not look at ``sysgal_feed_desde``: the explicit range is the operator's choice.
 
@@ -28,7 +29,7 @@ def compute(db, desde: date, hasta: date, *, aplicar: bool = False) -> dict:
     from app.models.document import Document
     from app.models.movement import Movement, mark_movement_content_updated
     from app.services.app_settings import parse_feed_desde
-    from app.services.resumen_movimiento import resumir
+    from app.services.resumen_movimiento import resumir, tiene_plazo
 
     inicio = parse_feed_desde(desde.isoformat())
     fin = parse_feed_desde((hasta + timedelta(days=1)).isoformat())
@@ -53,7 +54,8 @@ def compute(db, desde: date, hasta: date, *, aplicar: bool = False) -> dict:
             if texto and texto.strip():
                 texts.setdefault(movement_id, []).append(texto)
 
-    cambiados: list[tuple[int, str]] = []
+    cambiados: list[tuple[int, str | None]] = []
+    a_null = con_plazo = 0
     for movement in movements:
         nuevo = resumir(
             movement.procedure, movement.description, movement.folio, movement.stage,
@@ -61,6 +63,8 @@ def compute(db, desde: date, hasta: date, *, aplicar: bool = False) -> dict:
         )
         if nuevo != movement.resumen:
             cambiados.append((movement.id, nuevo))
+            a_null += nuevo is None
+            con_plazo += tiene_plazo(nuevo) and not tiene_plazo(movement.resumen)
 
     if aplicar:
         por_id = {m.id: m for m in movements}
@@ -74,9 +78,20 @@ def compute(db, desde: date, hasta: date, *, aplicar: bool = False) -> dict:
     return {
         "total": len(movements),
         "cambiados": len(cambiados),
+        "a_null": a_null,
+        "con_plazo": con_plazo,
         "aplicado": aplicar,
         "muestras": [nuevo for _id, nuevo in cambiados[:MUESTRAS]],
     }
+
+
+def reporte(result: dict) -> str:
+    """One-line summary of a ``compute`` result."""
+    estado = "listo" if result["aplicado"] else "simulado"
+    return (
+        f"{estado}: {result['total']} movimientos, {result['cambiados']} con cambios "
+        f"({result['a_null']} quedan en null, {result['con_plazo']} ganan línea de plazo)."
+    )
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -101,10 +116,9 @@ def main(argv=None) -> None:
     try:
         print("recalculando..." if args.aplicar else "DRY-RUN (no se escribe nada)...")
         result = compute(db, args.desde, args.hasta, aplicar=args.aplicar)
-        estado = "listo" if args.aplicar else "simulado"
-        print(f"{estado}: {result['total']} movimientos, {result['cambiados']} con cambios.")
+        print(reporte(result))
         for muestra in result["muestras"]:
-            print("---\n" + muestra)
+            print("---\n" + (muestra if muestra is not None else "(null)"))
     finally:
         db.close()
 

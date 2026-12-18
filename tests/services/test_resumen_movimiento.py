@@ -1,15 +1,14 @@
-"""S7.1-S7.4: rule-based ``resumen`` of a PJUD movement (no AI, no DB, no I/O).
+"""S7/S9: rule-based ``resumen`` of a PJUD movement (no AI, no DB, no I/O).
+
+S9 (Sysgal, 18/12): the resumen carries only the document's content (sumilla or
+operative part), an optional final "Plazo: ..." line, and is None without content.
 
 Every sample is invented: names, RUTs and ROLs belong to nobody.
 """
 
 import pytest
 
-from app.services.resumen_movimiento import (
-    RESUMEN_MAX_CHARS,
-    SIN_TEXTO,
-    resumir,
-)
+from app.services.resumen_movimiento import RESUMEN_MAX_CHARS, resumir
 
 ESCRITO = """EN LO PRINCIPAL: Opone excepciones; PRIMER OTROSÍ: Acompaña documentos; SEGUNDO OTROSÍ: Patrocinio y poder.
 
@@ -51,14 +50,30 @@ def _resolucion(cuerpo: str) -> str:
     return RESOLUCION_HEADER + cuerpo + RESOLUCION_FOOTER
 
 
-# --- S7.1 sumilla of an escrito ------------------------------------------------
+# --- S9.1 content only, no PJUD prefix -----------------------------------------
 
 
-def test_escrito_sumilla_one_line_per_part():
+@pytest.mark.parametrize(
+    "texto",
+    [ESCRITO, _resolucion("Téngase presente el patrocinio y poder conferido a la abogada.\n")],
+)
+def test_no_prefix_with_pjud_fields(texto):
+    resumen = resumir("Trámite Ficticio", "Descripción Ficticia", "915", "Etapa Ficticia", texto)
+
+    assert resumen
+    for campo in ("Trámite Ficticio", "Descripción Ficticia", "915", "folio", "Etapa Ficticia", "etapa"):
+        assert campo not in resumen
+    assert " — " not in resumen
+    assert "(sin texto del documento)" not in resumen
+
+
+# --- S7.1 / S9.1 sumilla of an escrito -----------------------------------------
+
+
+def test_escrito_gives_its_sumilla_only():
     resumen = resumir("Escrito", "Opone excepciones", "15", "Excepciones", ESCRITO)
 
     assert resumen == (
-        "Escrito — Opone excepciones (folio 15, etapa Excepciones)\n"
         "En lo principal: Opone excepciones;\n"
         "Primer otrosí: Acompaña documentos;\n"
         "Segundo otrosí: Patrocinio y poder"
@@ -97,10 +112,10 @@ def test_escrito_sumilla_one_line_per_part():
 def test_escrito_sumilla_tolerates_spelling_variants(texto, partes):
     resumen = resumir("Escrito", "Demanda", None, None, texto)
 
-    assert resumen.split("\n") == ["Escrito — Demanda", *partes]
+    assert resumen.split("\n") == partes
 
 
-# --- S7.2 operative part of a resolución ---------------------------------------
+# --- S7.2 / S9.1 operative part of a resolución --------------------------------
 
 
 @pytest.mark.parametrize(
@@ -128,73 +143,136 @@ def test_escrito_sumilla_tolerates_spelling_variants(texto, partes):
         ),
     ],
 )
-def test_resolucion_operative_part(cuerpo, operativa):
+def test_resolucion_gives_its_operative_part_only(cuerpo, operativa):
     resumen = resumir("Resolución", "Mero trámite", "16", None, _resolucion(cuerpo))
 
-    assert resumen == f"Resolución — Mero trámite (folio 16)\n{operativa}"
+    assert resumen == operativa
 
 
 def test_resolucion_operative_part_capped_near_600_chars():
     larga = "Téngase presente " + "lo expuesto por la parte ejecutante " * 40 + "."
     resumen = resumir("Resolución", "Téngase presente", None, None, _resolucion(larga))
 
-    cuerpo = resumen.split("\n", 1)[1]
-    assert cuerpo.startswith("Téngase presente lo expuesto")
-    assert len(cuerpo) <= 600
-    assert cuerpo.endswith("…")
+    assert resumen.startswith("Téngase presente lo expuesto")
+    assert len(resumen) <= 600
+    assert resumen.endswith("…")
 
 
-def test_text_without_sumilla_or_operative_part_keeps_only_the_prefix():
-    texto = "CERTIFICADO\nRegistro de audiencia sin observaciones.\n"
-
-    assert resumir("Actuación", "Certificado", "3", None, texto) == "Actuación — Certificado (folio 3)"
+# --- S9.2 plazo line ------------------------------------------------------------
 
 
-# --- S7.3 prefix and missing text ----------------------------------------------
+@pytest.mark.parametrize(
+    "cuerpo, plazo",
+    [
+        (  # plazo de N días, digits
+            "Como se pide, se concede a la parte ejecutante un plazo de 10 días para acompañar "
+            "el título.\n",
+            "plazo de 10 días",
+        ),
+        (  # plazo de N días, words and no accent
+            "Se accede a lo solicitado, con un plazo de cinco dias para su cumplimiento.\n",
+            "plazo de cinco dias",
+        ),
+        (  # dentro del plazo de N (N) días hábiles
+            "Téngase por interpuesta la demanda. Traslado al demandado para que la conteste "
+            "dentro del plazo de diez (10) días hábiles.\n",
+            "dentro del plazo de diez (10) días hábiles",
+        ),
+        (  # dentro de N días hábiles, word wrapped across lines
+            "Como se pide, acompáñese la escritura de mandato dentro de tres\ndías hábiles.\n",
+            "dentro de tres días hábiles",
+        ),
+        (  # dentro de N días, digits
+            "Se ordena a la parte demandante consignar los gastos dentro de 5 días.\n",
+            "dentro de 5 días",
+        ),
+        (  # dentro de tercero día
+            "A lo principal, téngase por opuestas las excepciones; traslado al ejecutante "
+            "para que las conteste dentro de tercero día.\n",
+            "dentro de tercero día",
+        ),
+        (  # dentro del quinto día
+            "Se tiene por evacuado el informe pericial. Las partes podrán objetarlo "
+            "dentro del quinto día.\n",
+            "dentro del quinto día",
+        ),
+        (  # uppercase, décimo without accent
+            "Se cita a las partes a audiencia de conciliación, la que deberá solicitarse "
+            "DENTRO DE DECIMO DIA.\n",
+            "DENTRO DE DECIMO DIA",
+        ),
+    ],
+)
+def test_explicit_deadline_adds_a_final_plazo_line(cuerpo, plazo):
+    resumen = resumir("Resolución", "Traslado", "21", "Discusión", _resolucion(cuerpo))
+
+    lineas = resumen.split("\n")
+    assert len(lineas) == 2
+    assert lineas[0].startswith(cuerpo.split(" ", 1)[0])
+    assert lineas[-1] == f"Plazo: {plazo}"
+
+
+@pytest.mark.parametrize(
+    "cuerpo",
+    [
+        "Téngase presente el patrocinio y poder conferido a la abogada.\n",
+        "Se fija audiencia de prueba para el quinto día hábil siguiente a la última "
+        "notificación.\n",
+    ],
+)
+def test_text_without_a_deadline_gets_no_plazo_line(cuerpo):
+    resumen = resumir("Resolución", "Mero trámite", "16", None, _resolucion(cuerpo))
+
+    assert "\n" not in resumen
+    assert "Plazo" not in resumen
+
+
+# --- S9.3 None without content ------------------------------------------------
 
 
 @pytest.mark.parametrize("texto", [None, "", "   \n\t "])
-def test_without_text_prefix_plus_marker(texto):
-    resumen = resumir("Resolución", "Cita a oír sentencia", "22", "Discusión", texto)
-
-    assert resumen == (
-        "Resolución — Cita a oír sentencia (folio 22, etapa Discusión)\n" + SIN_TEXTO
-    )
-    assert SIN_TEXTO == "(sin texto del documento)"
+def test_no_text_gives_none(texto):
+    assert resumir("Resolución", "Cita a oír sentencia", "22", "Discusión", texto) is None
 
 
-def test_prefix_omits_missing_fields_and_collapses_spaces():
-    assert resumir(None, "  Ingreso   de  demanda ", None, "  ", None) == (
-        "Ingreso de demanda\n(sin texto del documento)"
-    )
-    assert resumir("Escrito", "Téngase presente", None, "Prueba", None) == (
-        "Escrito — Téngase presente (etapa Prueba)\n(sin texto del documento)"
-    )
+@pytest.mark.parametrize(
+    "texto",
+    [
+        "CERTIFICADO\nRegistro de audiencia sin observaciones.\n",
+        # a deadline alone, without a sumilla or an operative part, is not a resumen
+        "ACTA\nSe deja constancia que el plazo de 5 días venció sin presentación de escritos.\n",
+    ],
+)
+def test_text_without_sumilla_or_operative_part_gives_none(texto):
+    assert resumir("Actuación", "Certificado", "3", None, texto) is None
 
 
 # --- S7.4 cap and determinism --------------------------------------------------
 
 
-def test_total_length_is_capped_at_1500_chars():
+def test_total_length_is_capped_at_1500_chars_keeping_the_plazo_line():
     partes = "; ".join(
         f"{ordinal} OTROSÍ: " + "solicita diligencia probatoria adicional " * 8
         for ordinal in ("PRIMER", "SEGUNDO", "TERCER", "CUARTO", "QUINTO", "SEXTO", "OCTAVO")
     )
     texto = "EN LO PRINCIPAL: Demanda; " + partes + ".\n\nS.J.L."
 
-    resumen = resumir("Escrito", "Demanda " * 50, "1", "Discusión", texto)
+    resumen = resumir("Escrito", "Demanda", "1", "Discusión", texto)
 
     assert RESUMEN_MAX_CHARS == 1500
     assert len(resumen) == 1500
     assert resumen.endswith("…")
-    assert len(resumir("Escrito", "x" * 5000, None, None, None)) <= 1500
+
+    con_plazo = resumir("Escrito", "Demanda", "1", None, texto + "\nPido se cite dentro de quinto día.")
+    assert len(con_plazo) == 1500
+    assert con_plazo.endswith("…\nPlazo: dentro de quinto día")
 
 
 def test_output_is_deterministic():
     args = ("Escrito", "Opone excepciones", "15", "Excepciones", ESCRITO)
 
     assert len({resumir(*args) for _ in range(5)}) == 1
-    resolucion = _resolucion("A lo principal, como se pide; al otrosí, téngase presente.\n")
+    resolucion = _resolucion("Traslado, dentro de quinto día. Notifíquese.\n")
     assert resumir("Resolución", "X", "1", None, resolucion) == resumir(
         "Resolución", "X", "1", None, resolucion
     )
