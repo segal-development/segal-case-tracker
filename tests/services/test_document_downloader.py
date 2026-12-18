@@ -971,9 +971,11 @@ class TestMovementResumenOnTextArrival:
         assert movement.actualizado_at is not None
 
     @pytest.mark.asyncio
-    async def test_movement_older_than_activation_is_not_summarized(
+    async def test_movement_older_than_activation_is_not_summarized_nor_reemitted(
         self, db, monkeypatch, _feed_desde
     ):
+        """S5: a movement stored before the activation is not news for Sysgal; its late text must
+        not bring it into the feed without a resumen (Sysgal 18/12: 8 such items, no resumen)."""
         monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: _ESCRITO_FICTICIO)
         movement, doc = _seed_movement_with_pending_doc(db)  # created 2026-12-01
         _feed_desde(db, "2026-12-05")
@@ -982,7 +984,7 @@ class TestMovementResumenOnTextArrival:
 
         db.refresh(movement)
         assert movement.resumen is None
-        assert movement.actualizado_at is not None
+        assert movement.actualizado_at is None
 
     @pytest.mark.asyncio
     async def test_empty_text_keeps_prefix_only_resumen(self, db, monkeypatch, _feed_desde):
