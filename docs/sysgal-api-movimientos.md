@@ -20,11 +20,13 @@ Read-only, pull (Sysgal's cron, every 10 min). Auth: `X-API-Key` (same key as th
   oldest first. A movement is served once, when it is detected; a later text does not bring it back.
 - **`cursor=actualizado&desde=...`** (for Sysgal): every movement after the
   `(coalesce(actualizado_at, created_at), id)` position, ascending. `actualizado_at` moves whenever the
-  movement's derived content changes: its text becoming available (its document was downloaded
-  and had text), which also recomputes its `resumen`. So a movement first served with
-  `texto: null` **appears once more** when its text arrives (with the new `texto` and `resumen`).
-  A movement whose text was already there when first read appears only once. A one-off
-  recomputation of `resumen` (see below) also brings the changed movements back once.
+  movement's derived content changes. When its document text arrives (downloaded, with text),
+  its `resumen` is recomputed. With the activation setting on (see `resumen`), the movement
+  **appears once more only when its `resumen` changed**, for example from `null` to the
+  extracted content. A text that leaves the `resumen` as it was, still `null` or the same
+  content, does not bring it back. A movement whose `resumen` was already there when first
+  read appears only once. A one-off recomputation of `resumen` (see below) also brings back,
+  once, only the movements whose `resumen` changed.
   This mode **excludes a case's history** (`es_historial: true`, below): only movements detected
   as new are served, and `total` and `next_cursor` count only those.
 
@@ -55,7 +57,7 @@ items after `desde`.
    "caratulado": "BANCO/CLIENTE", "rut_cliente": "18765432-1",
    "documento_url": "https://...", "documento_ruta": "gs://...",
    "sysgal_causa_id": 102, "texto": "PODER JUDICIAL ... ",
-   "resumen": "Resolución — Téngase presente (folio 12, etapa Discusión)\nTéngase presente el patrocinio y poder conferido.",
+   "resumen": "A lo principal, téngase por opuestas las excepciones; traslado al ejecutante para que las conteste dentro de quinto día.\nPlazo: dentro de quinto día",
    "es_historial": false}]}
 ```
 
@@ -67,24 +69,32 @@ New fields (present in every mode):
   there are several. Capped at 20,000 characters **including** the mark: a longer text is cut and
   ends with `…[truncado]`. `null` when there is no document, it is not downloaded yet, or its text
   is empty (scanned PDF).
-- `resumen`: a short Spanish summary built by rules, without AI: it only quotes or condenses what
-  the movement and its document say. Same input, same output. At most 1,500 characters (a cut
-  summary ends with `…`). Lines separated by `\n`:
-  - First line, always: `<tramite> — <descripcion>`, plus `(folio N, etapa X)` when present.
+- `resumen`: a short Spanish summary of **what the document says**, built by rules without AI:
+  it only quotes or condenses the document text. It never repeats `tramite`, `descripcion`,
+  `folio` or `etapa` (those are separate fields). Same input, same output. At most 1,500
+  characters (a cut summary ends with `…`, before the plazo line). Lines separated by `\n`:
   - Escritos: the sumilla, one line per part, e.g.
     `En lo principal: Opone excepciones;` / `Primer otrosí: Acompaña documentos`.
   - Resoluciones: the operative part, from the first sentence opening with a resolution formula
     (`Téngase`, `A lo principal`, `Se cita`, `No ha lugar`, `Traslado`, ...), about 600 characters.
-  - No text yet (no document, not downloaded, or a scanned PDF): the first line plus
-    `(sin texto del documento)`. When the text arrives the summary is recomputed and the item
-    reappears (`cursor=actualizado`).
-  - Text without a sumilla or a resolution formula: only the first line.
+  - Plazo (optional last line): when the text states an explicit deadline, the line
+    `Plazo: <phrase as written>` follows, e.g. `Plazo: dentro de quinto día`,
+    `Plazo: dentro del plazo de diez (10) días hábiles`, `Plazo: plazo de 5 días`. The phrase
+    is quoted from the document; CASE never computes a date from it. Recognized forms:
+    `plazo de N días`, `dentro de N días (hábiles)`, `dentro de(l) tercero / quinto / décimo …
+    día`, with N in digits or words, with or without accents.
 
-  `null` when not computed: summaries exist only for movements detected from the activation
+  `null` when there is nothing to summarize: no document, not downloaded yet, a scanned PDF
+  (no text), or a text with neither a sumilla nor a resolution formula. Show it as "resumen
+  pendiente". When the text arrives and yields a summary, the item reappears with it
+  (`cursor=actualizado`, same `movimiento_id`).
+
+  Also `null` when not computed: summaries exist only for movements detected from the activation
   setting `sysgal_feed_desde` (CASE `app_text_settings`, ISO date in Chile time) onward; with it
   unset nothing is computed. CASE can recompute a date range with
-  `scripts/recalcular_resumenes.py --desde AAAA-MM-DD --hasta AAAA-MM-DD [--aplicar]` (dry run
-  by default).
+  `scripts/recalcular_resumenes.py --desde AAAA-MM-DD --hasta AAAA-MM-DD [--aplicar]`. The dry
+  run (default) reports how many would change, become `null` or gain a plazo line, and writes
+  nothing. `--aplicar` writes and re-emits only the changed ones.
 - `es_historial`: `true` when CASE stored the movement while loading the case's **history**, not
   because it detected it as new. That happens on the case's first load in CASE (it had no
   movements yet, e.g. a causa newly incorporated from Sysgal) and on the silent initial load. Set

@@ -1,16 +1,17 @@
-"""Rule-based Spanish summary (``resumen``) of a PJUD movement, for the Sysgal feed (S7).
+"""Rule-based Spanish summary (``resumen``) of a PJUD movement, for the Sysgal feed (S7, S9).
 
-Pure and deterministic: no DB, no I/O, no AI. It only quotes or condenses what is
-there:
+Pure and deterministic: no DB, no I/O, no AI. It only quotes or condenses what the
+document says, never the PJUD fields (S9.1: Sysgal already shows them):
 
-* S7.3 prefix with the PJUD fields: ``"<trámite> — <descripción> (folio N, etapa X)"``.
 * S7.1 escritos: the sumilla at the top ("EN LO PRINCIPAL: …; PRIMER OTROSÍ: …"),
   one line per part. Parsing is shared with the public demandas
   (:func:`app.services.demanda_estructura.separar_petitorio`).
 * S7.2 resoluciones: the operative part, from the first sentence that opens with a
   typical resolution formula ("Téngase", "A lo principal", "Se cita", "No ha lugar"…),
   capped at about 600 chars.
-* No text (no document, or a scanned PDF): the prefix plus ``SIN_TEXTO``.
+* S9.2 an explicit deadline in the text adds a final ``"Plazo: <phrase as found>"`` line.
+  The phrase is quoted, never turned into a date.
+* S9.3 no text (no document, a scanned PDF) or nothing extracted: ``None``.
 * S7.4 the whole summary is at most ``RESUMEN_MAX_CHARS``.
 """
 
@@ -25,7 +26,7 @@ from app.services.demanda_estructura import limpiar_texto, separar_petitorio
 RESUMEN_MAX_CHARS = 1500
 OPERATIVA_MAX_CHARS = 600
 PARTE_MAX_CHARS = 300
-SIN_TEXTO = "(sin texto del documento)"
+PLAZO_PREFIJO = "Plazo: "
 ELLIPSIS = "…"
 
 # Formulas a resolution opens its operative part with (accent-insensitive).
@@ -54,10 +55,39 @@ def _patron(formula: str) -> str:
     )
 
 
+def _alternativas(palabras) -> str:
+    """Accent-insensitive regex alternation, longest first so "tercero" beats "tercer"."""
+    return "|".join(_patron(p) for p in sorted(set(palabras), key=len, reverse=True))
+
+
 _FORMULA_RE = re.compile(
+    r"(?<![\wÁÉÍÓÚÑáéíóúñ])(?:" + _alternativas(_FORMULAS) + r")(?![\wÁÉÍÓÚÑáéíóúñ])",
+    re.IGNORECASE,
+)
+
+# S9.2 explicit deadlines: "plazo de 10 días", "dentro del plazo de diez (10) días hábiles",
+# "dentro de tres días hábiles", "dentro de tercero/quinto/décimo día". Digits or words.
+_NUMEROS = (
+    "un", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez",
+    "once", "doce", "trece", "catorce", "quince", "dieciseis", "diecisiete", "dieciocho",
+    "diecinueve", "veinte", "veintiun", "veintiuno", "veintidos", "veintitres",
+    "veinticuatro", "veinticinco", "veintiseis", "veintisiete", "veintiocho", "veintinueve",
+    "treinta", "cuarenta", "cincuenta", "sesenta", "noventa",
+)
+_ORDINALES = (
+    "primer", "primero", "segundo", "tercer", "tercero", "cuarto", "quinto", "sexto",
+    "septimo", "setimo", "octavo", "noveno", "decimo",
+)
+_NUM = rf"(?:\d{{1,3}}|{_alternativas(_NUMEROS)})"
+_CANTIDAD = rf"{_NUM}(?:\s*\(\s*{_NUM}\s*\))?"
+_DIAS = r"d[ií]as?(?:\s+(?:h[aá]biles|corridos))?"
+_PLAZO_RE = re.compile(
     r"(?<![\wÁÉÍÓÚÑáéíóúñ])(?:"
-    + "|".join(_patron(f) for f in sorted(set(_FORMULAS), key=len, reverse=True))
-    + r")(?![\wÁÉÍÓÚÑáéíóúñ])",
+    rf"(?:dentro\s+del?\s+)?(?:plazo|t[eé]rmino)\s+"
+    rf"(?:(?:legal|fatal|com[uú]n|perentorio|improrrogable)\s+)?de\s+{_CANTIDAD}\s+{_DIAS}"
+    rf"|dentro\s+de(?:\s+los)?\s+{_CANTIDAD}\s+{_DIAS}"
+    rf"|dentro\s+del?\s+(?:{_alternativas(_ORDINALES)})\s+d[ií]a(?:\s+h[aá]bil)?"
+    r")(?![\wÁÉÍÓÚÑáéíóúñ])",
     re.IGNORECASE,
 )
 # What precedes an operative opening on the same line: nothing, a sentence end,
@@ -88,18 +118,6 @@ def _cortar(texto: str, maximo: int) -> str:
     if espacio > maximo // 2:
         corte = corte[:espacio]
     return corte.rstrip(" ,;:") + ELLIPSIS
-
-
-def _prefijo(tramite, descripcion, folio, etapa) -> str:
-    cabeza = " — ".join(p for p in (_limpio(tramite), _limpio(descripcion)) if p)
-    datos = []
-    if _limpio(folio):
-        datos.append(f"folio {_limpio(folio)}")
-    if _limpio(etapa):
-        datos.append(f"etapa {_limpio(etapa)}")
-    if datos:
-        cabeza = f"{cabeza} ({', '.join(datos)})" if cabeza else f"({', '.join(datos)})"
-    return cabeza
 
 
 def _sumilla(texto: str) -> str | None:
@@ -136,17 +154,34 @@ def _operativa(texto: str) -> str | None:
     return None
 
 
-def resumir(tramite, descripcion, folio, etapa, texto) -> str:
-    """Deterministic summary of one movement from its PJUD fields and document text."""
-    prefijo = _prefijo(tramite, descripcion, folio, etapa)
+def _plazo(texto: str) -> str | None:
+    """S9.2: the first explicit deadline phrase, as found (spacing collapsed), or None."""
+    match = _PLAZO_RE.search(_limpio(texto))
+    return match.group(0) if match else None
+
+
+def tiene_plazo(resumen: str | None) -> bool:
+    """Whether a stored resumen ends with the S9.2 plazo line."""
+    return bool(resumen) and "\n" in resumen and resumen.rsplit("\n", 1)[1].startswith(PLAZO_PREFIJO)
+
+
+def resumir(tramite, descripcion, folio, etapa, texto) -> str | None:
+    """Deterministic summary of one movement's document text, or None (S9.3).
+
+    The PJUD fields (``tramite``, ``descripcion``, ``folio``, ``etapa``) are accepted so
+    every caller passes the same movement, but they are never repeated (S9.1).
+    """
     if not isinstance(texto, str) or not texto.strip():
-        cuerpo = SIN_TEXTO
-    else:
-        cuerpo = _sumilla(texto) or _operativa(texto)
-    resumen = f"{prefijo}\n{cuerpo}" if cuerpo else prefijo
-    if len(resumen) > RESUMEN_MAX_CHARS:
-        resumen = resumen[: RESUMEN_MAX_CHARS - len(ELLIPSIS)] + ELLIPSIS
-    return resumen
+        return None
+    cuerpo = _sumilla(texto) or _operativa(texto)
+    if not cuerpo:
+        return None
+    plazo = _plazo(texto)
+    cola = f"\n{PLAZO_PREFIJO}{plazo}" if plazo else ""
+    maximo = RESUMEN_MAX_CHARS - len(cola)
+    if len(cuerpo) > maximo:
+        cuerpo = cuerpo[: maximo - len(ELLIPSIS)] + ELLIPSIS
+    return cuerpo + cola
 
 
 def corresponde_resumen(created_at: datetime | None, desde: datetime | None) -> bool:

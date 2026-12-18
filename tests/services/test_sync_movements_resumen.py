@@ -1,8 +1,9 @@
-"""S7.5: a newly stored movement gets its prefix-only ``resumen`` when the feed is active.
+"""S9.3: a newly stored movement has a null ``resumen`` (its document text arrives later).
 
-``sysgal_feed_desde`` (app_text_settings, ISO date) is the activation. Unset means
-nothing is computed. The setting is read through a short process cache so the
-per-case sync pays no extra round-trip (tests/services/test_roundtrips_per_case.py).
+Before S9 the insert stored a prefix-only resumen after the ``sysgal_feed_desde``
+activation. The resumen now carries only document content, so the insert stores NULL
+and does not read the setting at all: the per-case sync pays no round-trip for it
+(tests/services/test_roundtrips_per_case.py). The downloader computes it with the text.
 """
 
 from datetime import datetime, timedelta
@@ -56,7 +57,7 @@ def _sync(db, case, *scraped):
     SyncService(db).sync_movements(case.id, list(scraped), silent=True)
 
 
-def test_new_movement_after_activation_gets_prefix_only_resumen(db):
+def test_new_movement_after_activation_stores_null_resumen(db):
     case = _case(db)
     yesterday = (datetime.utcnow() - timedelta(days=1)).date().isoformat()
     _activate(db, yesterday)
@@ -64,10 +65,7 @@ def test_new_movement_after_activation_gets_prefix_only_resumen(db):
     _sync(db, case, _scraped("7"))
 
     movement = db.query(Movement).one()
-    assert movement.resumen == (
-        "Resolución — Téngase presente (folio 7, etapa Discusión)\n"
-        "(sin texto del documento)"
-    )
+    assert movement.resumen is None
     assert movement.actualizado_at is None  # first serve is by created_at
 
 
@@ -105,14 +103,12 @@ def test_existing_movement_is_not_recomputed(db):
     _sync(db, case, _scraped("7"), _scraped("8"))
 
     rows = {m.folio: m.resumen for m in db.query(Movement).all()}
-    assert rows["7"] is None
-    assert rows["8"].startswith("Resolución — Téngase presente (folio 8")
+    assert rows == {"7": None, "8": None}
 
 
-def test_setting_is_read_once_per_process_window_not_per_movement(db):
+def test_insert_reads_no_setting_even_with_a_cold_cache(db):
     case = _case(db)
-    _activate(db, (datetime.utcnow() - timedelta(days=1)).date().isoformat())
-    _sync(db, case, _scraped("1"))  # warms the cache
+    _activate(db, (datetime.utcnow() - timedelta(days=1)).date().isoformat())  # cold cache
 
     reads = {"n": 0}
 
@@ -123,9 +119,10 @@ def test_setting_is_read_once_per_process_window_not_per_movement(db):
     engine = db.get_bind()
     event.listen(engine, "before_cursor_execute", listener)
     try:
-        _sync(db, case, *(_scraped(str(n)) for n in range(2, 7)))
+        _sync(db, case, *(_scraped(str(n)) for n in range(1, 7)))
     finally:
         event.remove(engine, "before_cursor_execute", listener)
 
     assert reads["n"] == 0
-    assert db.query(Movement).filter(Movement.resumen.isnot(None)).count() == 6
+    assert db.query(Movement).count() == 6
+    assert db.query(Movement).filter(Movement.resumen.isnot(None)).count() == 0
