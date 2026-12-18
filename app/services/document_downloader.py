@@ -184,8 +184,16 @@ def _mark_movement_text_available(db, doc: Document) -> None:
     movement_id = getattr(doc, "movement_id", None)
     if not doc.texto or movement_id is None:
         return
-    from app.models.movement import mark_movement_content_updated
+    from app.models.movement import Movement, mark_movement_content_updated
+    from app.services import app_settings
 
+    # S5: with the feed active, a movement stored before the activation is not news for
+    # Sysgal; its late text must not bring it into the feed (it would arrive without resumen).
+    desde = app_settings.sysgal_feed_desde(db)
+    if desde is not None:
+        movement = db.get(Movement, movement_id)
+        if movement is None or movement.created_at < desde:
+            return
     _recompute_movement_resumen(db, doc, movement_id)
     mark_movement_content_updated(db, movement_id)
 
