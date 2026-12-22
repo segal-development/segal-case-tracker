@@ -1,4 +1,7 @@
-FROM python:3.11-slim
+# Pinned by digest: when the floating tag moved upstream (22-12-2026) every
+# layer lost its cache and the QA deploy went from ~1 min to ~10 min.
+# Bump this digest on purpose (security updates), not by surprise.
+FROM python:3.11-slim@sha256:d53230baf257e695b3d3096b8bfe47bb24ebde171eb74b9d3c5164cf017849cf
 
 WORKDIR /app
 
