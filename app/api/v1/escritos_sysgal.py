@@ -4,7 +4,7 @@ Sysgal's numbers are passed through untouched; we only add ``lawyer_id`` / ``cas
 """
 
 from datetime import date
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -18,6 +18,8 @@ router = APIRouter()
 
 SYSGAL_DOWN = "Sysgal no respondió. Intenta de nuevo en unos minutos."
 DEFAULT_LIMITE = 100
+
+Origen = Literal["autoservicio", "encargo"]
 
 
 def get_sysgal_client() -> SysgalClient:
@@ -35,13 +37,14 @@ def _check_range(desde: date, hasta: date) -> None:
 async def estadisticas(
     desde: date,
     hasta: date,
+    origen: Optional[Origen] = None,
     db: Session = Depends(get_db),
     _admin: str = Depends(require_admin),
     client: SysgalClient = Depends(get_sysgal_client),
 ):
     _check_range(desde, hasta)
     try:
-        body = client.escritos_estadisticas(desde, hasta)
+        body = client.escritos_estadisticas(desde, hasta, origen=origen)
     except SysgalError:
         raise HTTPException(status_code=502, detail=SYSGAL_DOWN) from None
     return svc.enrich_stats(db, body)
@@ -55,13 +58,14 @@ async def listado(
     tipo_id: Optional[str] = None,
     desde_id: Optional[int] = None,
     limite: int = Query(DEFAULT_LIMITE, ge=1, le=MAX_ESCRITOS_PER_PAGE),
+    origen: Optional[Origen] = None,
     db: Session = Depends(get_db),
     _admin: str = Depends(require_admin),
     client: SysgalClient = Depends(get_sysgal_client),
 ):
     _check_range(desde, hasta)
     try:
-        body = client.escritos(desde, hasta, abogado_id, tipo_id, desde_id, limite)
+        body = client.escritos(desde, hasta, abogado_id, tipo_id, desde_id, limite, origen=origen)
     except SysgalError:
         raise HTTPException(status_code=502, detail=SYSGAL_DOWN) from None
     return svc.enrich_page(db, body)

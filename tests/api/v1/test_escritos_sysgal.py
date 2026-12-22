@@ -45,19 +45,25 @@ def _headers(rut):
 class FakeClient:
     def __init__(self, stats=None, page=None, error=None):
         self.stats, self.page, self.error = stats or STATS, page or PAGE, error
-        self.stats_calls, self.page_calls = [], []
+        self.stats_calls, self.page_calls, self.origenes = [], [], []
 
-    def escritos_estadisticas(self, desde, hasta):
+    def escritos_estadisticas(self, desde, hasta, origen=None):
         self.stats_calls.append((desde, hasta))
+        self.origenes.append(origen)
         if self.error:
             raise self.error
         return dict(self.stats)
 
-    def escritos(self, desde, hasta, abogado_id=None, tipo_id=None, desde_id=None, limite=500):
+    def escritos(self, desde, hasta, abogado_id=None, tipo_id=None, desde_id=None, limite=500, origen=None):
         self.page_calls.append((desde, hasta, abogado_id, tipo_id, desde_id, limite))
+        self.origenes.append(origen)
         if self.error:
             raise self.error
         return dict(self.page)
+
+
+def _override(fc):
+    app.dependency_overrides[api.get_sysgal_client] = lambda: fc
 
 
 @pytest.fixture
@@ -116,7 +122,46 @@ class TestEstadisticas:
             r = client.get(f"{BASE}/estadisticas?desde=2026-09-01&hasta=2026-09-30", headers=admin)
         finally:
             app.dependency_overrides.pop(api.get_sysgal_client, None)
-        assert r.status_code == 200 and r.json() == empty
+        assert r.status_code == 200 and r.json() == {**empty, "por_tipo_origen": [], "por_redactor": []}
+
+    def test_passes_through_por_tipo_origen_and_por_redactor(self, client, admin, people):
+        por_tipo_origen = [{"tipo_id": TIPO, "tipo": "CURSO_PROGRESIVO_ABAN", "origen": "autoservicio", "total": 9},
+                           {"tipo_id": None, "tipo": "ABANDONO_3_ANOS", "origen": "encargo", "total": 3}]
+        por_redactor = [{"redactor_id": "gd-7", "redactor_nombre": "Ana Redactora", "total": 2,
+                         "por_tipo": [{"tipo_id": None, "tipo": "ABANDONO_3_ANOS", "total": 2}]},
+                        {"redactor_id": None, "redactor_nombre": None, "total": 1,
+                         "por_tipo": [{"tipo_id": None, "tipo": "ABANDONO_3_ANOS", "total": 1}]}]
+        fc = FakeClient(stats={**STATS, "por_tipo_origen": por_tipo_origen, "por_redactor": por_redactor})
+        _override(fc)
+        try:
+            r = client.get(f"{BASE}/estadisticas?desde=2026-10-06&hasta=2026-11-12", headers=admin)
+        finally:
+            app.dependency_overrides.pop(api.get_sysgal_client, None)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["por_tipo_origen"] == por_tipo_origen and body["por_redactor"] == por_redactor
+        assert body["total"] == 27 and body["por_tipo"] == STATS["por_tipo"]
+        assert [a["lawyer_id"] for a in body["por_abogado"]] == [None, people.id, None]
+
+    def test_new_keys_default_to_empty_lists(self, client, admin, fake):
+        body = client.get(f"{BASE}/estadisticas?desde=2026-10-06&hasta=2026-11-12", headers=admin).json()
+        assert body["por_tipo_origen"] == [] and body["por_redactor"] == []
+
+    @pytest.mark.parametrize("origen", ["autoservicio", "encargo"])
+    def test_origen_forwarded(self, client, admin, fake, origen):
+        r = client.get(f"{BASE}/estadisticas?desde=2026-10-06&hasta=2026-11-12&origen={origen}", headers=admin)
+        assert r.status_code == 200
+        assert fake.stats_calls == [(date(2026, 10, 6), date(2026, 11, 12))] and fake.origenes == [origen]
+
+    def test_no_origen_forwards_none(self, client, admin, fake):
+        assert client.get(f"{BASE}/estadisticas?desde=2026-10-06&hasta=2026-11-12", headers=admin).status_code == 200
+        assert fake.origenes == [None]
+
+    @pytest.mark.parametrize("origen", ["otro", "AUTOSERVICIO", ""])
+    def test_invalid_origen_is_422(self, client, admin, fake, origen):
+        r = client.get(f"{BASE}/estadisticas?desde=2026-10-06&hasta=2026-11-12&origen={origen}", headers=admin)
+        assert r.status_code == 422
+        assert fake.stats_calls == []
 
     def test_range_over_six_months(self, client, admin, fake):
         r = client.get(f"{BASE}/estadisticas?desde=2026-01-01&hasta=2026-11-10", headers=admin)
@@ -163,11 +208,41 @@ class TestListado:
         assert body["desde"] == "2026-11-01" and body["siguiente_desde_id"] == 5
         assert set(body["data"][0]) == {"id_escrito", "id_causa", "rol", "tribunal", "tipo_id", "tipo",
                                         "fecha_generacion", "abogado_id", "nombre", "origen",
-                                        "lawyer_id", "case_id"}
+                                        "redactor_id", "redactor_nombre", "lawyer_id", "case_id"}
         assert [(e["id_escrito"], e["lawyer_id"], e["case_id"]) for e in body["data"]] == [
             (3, people.id, case.id), (5, None, None)]
         assert body["data"][1]["tipo_id"] is None
         assert fake.page_calls == [(date(2026, 11, 1), date(2026, 11, 12), None, None, None, 100)]
+        assert fake.origenes == [None]
+
+    def test_redactor_fields(self, client, admin, people):
+        rows = [{**PAGE["data"][0], "redactor_id": None, "redactor_nombre": None},
+                {**PAGE["data"][1], "redactor_id": "gd-7", "redactor_nombre": "Ana Redactora"},
+                PAGE["data"][1]]
+        fc = FakeClient(page={**PAGE, "data": rows})
+        _override(fc)
+        try:
+            r = client.get(f"{BASE}/listado?desde=2026-11-01&hasta=2026-11-12", headers=admin)
+        finally:
+            app.dependency_overrides.pop(api.get_sysgal_client, None)
+        assert r.status_code == 200
+        assert [(e["redactor_id"], e["redactor_nombre"]) for e in r.json()["data"]] == [
+            (None, None), ("gd-7", "Ana Redactora"), (None, None)]
+        assert [e["id_escrito"] for e in r.json()["data"]] == [3, 5, 5]
+
+    @pytest.mark.parametrize("origen", ["autoservicio", "encargo"])
+    def test_origen_forwarded(self, client, admin, fake, origen):
+        r = client.get(f"{BASE}/listado?desde=2026-11-01&hasta=2026-11-12&abogado_id=93&origen={origen}",
+                       headers=admin)
+        assert r.status_code == 200
+        assert fake.page_calls == [(date(2026, 11, 1), date(2026, 11, 12), 93, None, None, 100)]
+        assert fake.origenes == [origen]
+
+    @pytest.mark.parametrize("origen", ["otro", "Encargo", ""])
+    def test_invalid_origen_is_422(self, client, admin, fake, origen):
+        r = client.get(f"{BASE}/listado?desde=2026-11-01&hasta=2026-11-12&origen={origen}", headers=admin)
+        assert r.status_code == 422
+        assert fake.page_calls == []
 
     def test_passes_filters_and_cursor(self, client, admin, fake):
         r = client.get(f"{BASE}/listado?desde=2026-11-01&hasta=2026-11-12&abogado_id=93&tipo_id={TIPO}"

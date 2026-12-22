@@ -453,14 +453,16 @@ class SysgalClient:
             raise SysgalError("Sysgal causas_sin_gestion body has no 'data' list (HTTP 200)")
         return body
 
-    def escritos_estadisticas(self, desde: date, hasta: date) -> dict:
+    def escritos_estadisticas(self, desde: date, hasta: date, origen: Optional[str] = None) -> dict:
         """``GET /api_sync/escritos_estadisticas``: escritos generated in GEDOC, as received.
 
         Production wraps it as ``{"success": true, "data": {...}}``; the bare form is accepted too.
+        ``origen`` (``autoservicio`` | ``encargo``) is sent only when given.
         """
-        body = self._get_json(
-            _ESCRITOS_ESTADISTICAS_PATH, {"desde": desde.isoformat(), "hasta": hasta.isoformat()}
-        )
+        params: dict = {"desde": desde.isoformat(), "hasta": hasta.isoformat()}
+        if origen is not None:
+            params["origen"] = origen
+        body = self._get_json(_ESCRITOS_ESTADISTICAS_PATH, params)
         if isinstance(body, dict) and isinstance(body.get("data"), dict):
             body = body["data"]
         if (
@@ -479,6 +481,7 @@ class SysgalClient:
         tipo_id: Optional[str] = None,
         desde_id: Optional[int] = None,
         limite: int = MAX_ESCRITOS_PER_PAGE,
+        origen: Optional[str] = None,
     ) -> dict:
         """One page of ``GET /api_sync/escritos``, as received (``data`` + ``siguiente_desde_id``)."""
         if not 1 <= limite <= MAX_ESCRITOS_PER_PAGE:
@@ -490,6 +493,8 @@ class SysgalClient:
             params["tipo_id"] = tipo_id
         if desde_id is not None:
             params["desde_id"] = desde_id
+        if origen is not None:
+            params["origen"] = origen
         body = self._get_json(_ESCRITOS_PATH, params)
         if not isinstance(body, dict) or not isinstance(body.get("data"), list):
             raise SysgalError("Sysgal escritos body has no 'data' list (HTTP 200)")

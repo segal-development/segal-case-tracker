@@ -34,18 +34,29 @@ def _lawyer_by_sysgal(db: Session) -> dict[int, int]:
 
 
 def enrich_stats(db: Session, stats: dict) -> dict:
-    """Stats as received, each ``por_abogado`` row with ``lawyer_id`` (null when unmapped)."""
+    """Stats as received, each ``por_abogado`` row with ``lawyer_id`` (null when unmapped).
+
+    ``por_tipo_origen`` and ``por_redactor`` pass through untouched; ``[]`` when Sysgal omits them.
+    """
     lawyers = _lawyer_by_sysgal(db)
     rows = [
         {**row, "lawyer_id": lawyers.get(row.get("abogado_id"))}
         for row in stats.get("por_abogado", [])
         if isinstance(row, dict)
     ]
-    return {**stats, "por_abogado": rows}
+    return {
+        **stats,
+        "por_abogado": rows,
+        "por_tipo_origen": stats.get("por_tipo_origen", []),
+        "por_redactor": stats.get("por_redactor", []),
+    }
 
 
 def enrich_page(db: Session, page: dict) -> dict:
-    """A page as received with ``lawyer_id`` and ``case_id`` per row (one causa query per page)."""
+    """A page as received with ``lawyer_id`` and ``case_id`` per row (one causa query per page).
+
+    ``redactor_id`` / ``redactor_nombre`` pass through; null when Sysgal omits them.
+    """
     items = [row for row in page.get("data", []) if isinstance(row, dict)]
     ids = {row["id_causa"] for row in items if row.get("id_causa") is not None}
     case_by_causa: dict[int, int] = {}
@@ -57,7 +68,13 @@ def enrich_page(db: Session, page: dict) -> dict:
         )
     lawyers = _lawyer_by_sysgal(db)
     data = [
-        {**row, "lawyer_id": lawyers.get(row.get("abogado_id")), "case_id": case_by_causa.get(row.get("id_causa"))}
+        {
+            "redactor_id": None,
+            "redactor_nombre": None,
+            **row,
+            "lawyer_id": lawyers.get(row.get("abogado_id")),
+            "case_id": case_by_causa.get(row.get("id_causa")),
+        }
         for row in items
     ]
     return {**page, "data": data}

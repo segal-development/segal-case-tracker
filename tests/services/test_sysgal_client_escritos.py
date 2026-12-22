@@ -82,6 +82,26 @@ class TestEscritosEstadisticas:
             "params": {"desde": "2026-10-06", "hasta": "2026-11-12"},
         }
 
+    @pytest.mark.parametrize("origen", ["autoservicio", "encargo"])
+    def test_sends_origen(self, origen):
+        seen = {}
+
+        def handler(request):
+            seen["params"] = dict(request.url.params)
+            return httpx.Response(200, content=RAW_STATS, headers={"content-type": "application/json"})
+
+        _client(handler).escritos_estadisticas(D1, D2, origen=origen)
+        assert seen["params"] == {"desde": "2026-10-06", "hasta": "2026-11-12", "origen": origen}
+
+    def test_new_keys_passed_through(self):
+        extra = {"por_tipo_origen": [{"tipo_id": "t", "tipo": "T", "origen": "encargo", "total": 2}],
+                 "por_redactor": [{"redactor_id": None, "redactor_nombre": None, "total": 2,
+                                   "por_tipo": [{"tipo_id": "t", "tipo": "T", "total": 2}]}]}
+        body = {"success": True, "data": {"desde": "a", "hasta": "b", "total": 2, "por_abogado": [],
+                                          "por_tipo": [], **extra}}
+        stats = _client(lambda r: httpx.Response(200, json=body)).escritos_estadisticas(D1, D2, origen="encargo")
+        assert stats == body["data"]
+
     @pytest.mark.parametrize("body", [[1], {"foo": 1}, {"por_abogado": [], "por_tipo": "x"}, {"por_abogado": "x", "por_tipo": []}])
     def test_malformed_body_is_an_error(self, body):
         with pytest.raises(SysgalError):
@@ -149,6 +169,23 @@ class TestEscritos:
 
         _client(handler).escritos(D1, D2)
         assert seen["params"] == {"desde": "2026-10-06", "hasta": "2026-11-12", "limite": "500"}
+
+    @pytest.mark.parametrize("origen", ["autoservicio", "encargo"])
+    def test_sends_origen(self, origen):
+        seen = {}
+
+        def handler(request):
+            seen["params"] = dict(request.url.params)
+            return httpx.Response(200, json={"data": []})
+
+        _client(handler).escritos(D1, D2, abogado_id=93, origen=origen)
+        assert seen["params"] == {"desde": "2026-10-06", "hasta": "2026-11-12", "abogado_id": "93",
+                                  "limite": "500", "origen": origen}
+
+    def test_redactor_fields_as_received(self):
+        row = {"id_escrito": 9, "origen": "encargo", "redactor_id": "gd-7", "redactor_nombre": "Ana"}
+        page = _client(lambda r: httpx.Response(200, json={"data": [row]})).escritos(D1, D2, origen="encargo")
+        assert page["data"] == [row]
 
     @pytest.mark.parametrize("limite", [0, 501])
     def test_limit_out_of_range_rejected_without_request(self, limite):
