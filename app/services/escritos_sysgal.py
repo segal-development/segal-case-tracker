@@ -36,7 +36,9 @@ def _lawyer_by_sysgal(db: Session) -> dict[int, int]:
 def enrich_stats(db: Session, stats: dict) -> dict:
     """Stats as received, each ``por_abogado`` row with ``lawyer_id`` (null when unmapped).
 
-    ``por_tipo_origen`` and ``por_redactor`` pass through untouched; ``[]`` when Sysgal omits them.
+    ``por_tipo_origen``, ``por_redactor`` and ``presentados_por_redactor`` pass through untouched;
+    ``[]`` when Sysgal omits them. ``presentados_total`` is ``None`` when omitted, so an old
+    payload reads as unknown and never as a real zero.
     """
     lawyers = _lawyer_by_sysgal(db)
     rows = [
@@ -49,6 +51,8 @@ def enrich_stats(db: Session, stats: dict) -> dict:
         "por_abogado": rows,
         "por_tipo_origen": stats.get("por_tipo_origen", []),
         "por_redactor": stats.get("por_redactor", []),
+        "presentados_total": stats.get("presentados_total"),
+        "presentados_por_redactor": stats.get("presentados_por_redactor", []),
     }
 
 

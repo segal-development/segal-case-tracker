@@ -122,7 +122,10 @@ class TestEstadisticas:
             r = client.get(f"{BASE}/estadisticas?desde=2026-09-01&hasta=2026-09-30", headers=admin)
         finally:
             app.dependency_overrides.pop(api.get_sysgal_client, None)
-        assert r.status_code == 200 and r.json() == {**empty, "por_tipo_origen": [], "por_redactor": []}
+        assert r.status_code == 200 and r.json() == {
+            **empty, "por_tipo_origen": [], "por_redactor": [],
+            "presentados_total": None, "presentados_por_redactor": [],
+        }
 
     def test_passes_through_por_tipo_origen_and_por_redactor(self, client, admin, people):
         por_tipo_origen = [{"tipo_id": TIPO, "tipo": "CURSO_PROGRESIVO_ABAN", "origen": "autoservicio", "total": 9},
@@ -146,6 +149,22 @@ class TestEstadisticas:
     def test_new_keys_default_to_empty_lists(self, client, admin, fake):
         body = client.get(f"{BASE}/estadisticas?desde=2026-10-06&hasta=2026-11-12", headers=admin).json()
         assert body["por_tipo_origen"] == [] and body["por_redactor"] == []
+        # Absent presentados must read as unknown (null), never as a real zero.
+        assert body["presentados_total"] is None and body["presentados_por_redactor"] == []
+
+    def test_passes_through_presentados(self, client, admin, people):
+        presentados = [{"redactor_id": "gd-7", "redactor_nombre": "Ana Redactora", "total": 283},
+                       {"redactor_id": "gd-9", "redactor_nombre": "Bruno Redactor", "total": 217}]
+        fc = FakeClient(stats={**STATS, "presentados_total": 500, "presentados_por_redactor": presentados})
+        _override(fc)
+        try:
+            r = client.get(f"{BASE}/estadisticas?desde=2026-12-01&hasta=2026-12-22", headers=admin)
+        finally:
+            app.dependency_overrides.pop(api.get_sysgal_client, None)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["presentados_total"] == 500 and body["presentados_por_redactor"] == presentados
+        assert body["total"] == 27 and body["por_tipo"] == STATS["por_tipo"]
 
     @pytest.mark.parametrize("origen", ["autoservicio", "encargo"])
     def test_origen_forwarded(self, client, admin, fake, origen):
