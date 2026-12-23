@@ -30,7 +30,9 @@ from zoneinfo import ZoneInfo
 from dateutil.relativedelta import relativedelta
 
 from sqlalchemy import and_, func, or_
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 import re as _re
 import unicodedata
@@ -105,6 +107,119 @@ def _today_chile() -> date:
     significant for deadline boundaries.
     """
     return datetime.now(_CHILE_TZ).date()
+
+
+class _VirtualRevival:
+    """Step 4's revival of an unchanged plazo, done in memory only.
+
+    Every recompute used to revive each current plazo (``status='active'``, verdict
+    cleared, ``computed_at`` stamped) and let steps 5-6b close and judge it again:
+    for an unchanged row that is two UPDATEs per row per recompute to land on the
+    very same values (the nightly sweep does it for every case). Here the revived
+    values are installed as the row's COMMITTED state (no history, nothing to
+    flush), the status queries of steps 5b-6b also see the revived ``expired``
+    rows, and ``reconcile`` writes only what really changed against the database.
+    """
+
+    _ATTRS = ("status", "verdict", "verdict_movement_id", "verdict_acted_on",
+              "verdict_computed_at", "computed_at")
+    _FAKE = {"status": "active", "verdict": None, "verdict_movement_id": None,
+             "verdict_acted_on": None, "verdict_computed_at": None}
+
+    def __init__(self) -> None:
+        self._rows: list[tuple[CaseDeadline, dict]] = []
+
+    def revive(self, row: CaseDeadline) -> None:
+        snapshot = {a: getattr(row, a) for a in self._ATTRS}
+        for attr, value in self._FAKE.items():
+            set_committed_value(row, attr, value)
+        self._rows.append((row, snapshot))
+
+    def active_clause(self):
+        """``status == 'active'``, plus the rows revived in memory (still expired in SQL)."""
+        ids = [row.id for row, snap in self._rows if snap["status"] == "expired"]
+        if not ids:
+            return CaseDeadline.status == "active"
+        return or_(CaseDeadline.status == "active", CaseDeadline.id.in_(ids))
+
+    @staticmethod
+    def _committed(row: CaseDeadline, attr: str):
+        hist = sa_inspect(row).attrs[attr].history
+        values = hist.deleted or hist.unchanged
+        return values[0] if values else None
+
+    def reconcile(self) -> None:
+        """Put back the database truth as committed state, then set what changed."""
+        for row, snapshot in self._rows:
+            current = {a: getattr(row, a) for a in self._ATTRS}
+            truth = {}
+            for attr in self._ATTRS:
+                committed = self._committed(row, attr)
+                fake = self._FAKE.get(attr, snapshot[attr])
+                # A real flush since step 4 moved the committed value off the fake one.
+                truth[attr] = snapshot[attr] if committed == fake else committed
+                set_committed_value(row, attr, truth[attr])
+            verdict_attrs = ("verdict", "verdict_movement_id", "verdict_acted_on")
+            verdict_changed = any(current[a] != truth[a] for a in verdict_attrs)
+            changed = verdict_changed or current["status"] != truth["status"]
+            if not changed:
+                continue
+            for attr in ("status", *verdict_attrs):
+                if current[attr] != truth[attr]:
+                    setattr(row, attr, current[attr])
+            if verdict_changed:
+                row.verdict_computed_at = current["verdict_computed_at"]
+            row.computed_at = datetime.now(timezone.utc)
+        self._rows.clear()
+
+
+#: Verdicts that mean the firm did NOT file the escrito (``None`` = not judged yet).
+_SIN_ESCRITO_VERDICTS = (None, Verdict.NO_CUMPLIDO.value)
+
+
+def _fatal_floor_rows(
+    rows: Iterable[CaseDeadline], today: date
+) -> tuple[bool, list[CaseDeadline]]:
+    """S5: ``(due_today, overdue_sin_escrito)`` among the case's actionable rows.
+
+    ``rows`` are the per-side actionable rows (active / no_cumplido / expired).
+    Only colour-eligible fatal plazos count: the appeal window
+    (``SEMAFORO_EXCLUDED_VALUES``) never colours. ``due_today``: one is still active
+    and due today. ``overdue_sin_escrito``: the active / expired ones that lapsed
+    WITHOUT an escrito (verdict ``no_cumplido`` or not judged), untouched by a human,
+    within the Fase 0 window (``_fase0.reddens``).
+    """
+    due_today = False
+    overdue: list[CaseDeadline] = []
+    for row in rows:
+        if row.deadline_type not in FATAL_DEADLINE_VALUES or row.deadline_type in SEMAFORO_EXCLUDED_VALUES:
+            continue
+        if row.due_date > today or not _fase0.reddens(row, today):
+            continue
+        if row.status == "active" and row.due_date == today:
+            due_today = True
+        elif (
+            row.status in ("active", "expired")
+            and row.verdict in _SIN_ESCRITO_VERDICTS
+            and row.marked_by is None
+            and row.marked_at is None
+        ):
+            overdue.append(row)
+    return due_today, overdue
+
+
+def _fatal_floor_applies(rows: Iterable[CaseDeadline], reddening: Iterable[CaseDeadline], today: date) -> bool:
+    """S5: a fatal plazo of the firm forces ROJO, over any liberación override.
+
+    True when a colour-eligible fatal plazo is due today, lapsed without an escrito
+    within the window (``_fatal_floor_rows``), or a Fase 0 lost fatal plazo
+    (``reddening``) reddens the case.
+    """
+    rows = list(rows)
+    if any(True for _ in reddening):
+        return True
+    due_today, overdue = _fatal_floor_rows(rows, today)
+    return due_today or bool(overdue)
 
 # Semáforo thresholds (in días hábiles)
 _SEMAFORO_ROJO_MAX = 1    # ≤ 1 → ROJO (0 or negative also ROJO)
@@ -536,6 +651,7 @@ class DeadlineEngine:
 
         # Step 4: upsert case_deadlines for each active trigger.
         new_trigger_keys: dict[str, date] = {}  # deadline_type → triggered_at
+        virtual = _VirtualRevival()
 
         for deadline_type, trigger in triggers.items():
             triggered_at = cls._triggered_at_date(trigger)
@@ -582,6 +698,14 @@ class DeadlineEngine:
                     computed_at=datetime.now(timezone.utc),
                 )
                 db.add(row)
+            elif existing.due_date == due_date and existing.status in ("active", "expired") and not (
+                existing.status == "expired"
+                and (existing.marked_by is not None or existing.marked_at is not None)
+            ):
+                # Same plazo, same due date: the revival below is the steady state of
+                # every recompute (steps 5-6b re-close and re-judge it). Done in memory
+                # only, so an unchanged row is never UPDATEd (see _VirtualRevival).
+                virtual.revive(existing)
             else:
                 existing.due_date = due_date
                 existing.status = "active"
@@ -701,7 +825,7 @@ class DeadlineEngine:
                 db.query(CaseDeadline)
                 .filter(
                     CaseDeadline.case_id == case.id,
-                    CaseDeadline.status == "active",
+                    virtual.active_clause(),
                     CaseDeadline.deadline_type.in_(actionable_values),
                     CaseDeadline.is_manual == False,  # noqa: E712
                 )
@@ -732,7 +856,7 @@ class DeadlineEngine:
                 .filter(
                     CaseDeadline.case_id == case.id,
                     CaseDeadline.deadline_type == DeadlineType.EXCEPCIONES_8D.value,
-                    CaseDeadline.status == "active",
+                    virtual.active_clause(),
                 )
                 .first()
             )
@@ -764,7 +888,7 @@ class DeadlineEngine:
             db.query(CaseDeadline)
             .filter(
                 CaseDeadline.case_id == case.id,
-                CaseDeadline.status == "active",
+                virtual.active_clause(),
                 CaseDeadline.is_manual == False,  # noqa: E712
                 CaseDeadline.due_date < today,
             )
@@ -779,6 +903,8 @@ class DeadlineEngine:
                 and cls._term_elapsed(row, today, movements)
             ):
                 row.status = "expired"
+        # Write only the NET change of the rows revived in memory at step 4.
+        virtual.reconcile()
         db.flush()
 
         # Step 6c: a plazo closed BEFORE its escrito was known keeps a stale miss
@@ -801,16 +927,17 @@ class DeadlineEngine:
         prescripcion_cumplida, prescripcion_fecha = _compute_prescripcion(case, today, movements)
 
         # Step 8: write denormalized Case columns.
-        # ONE query serves the Fase 0 rules, the compliance flag and next_deadline_at
-        # (every statement is a Cloud SQL round-trip, see
+        # ONE query serves the Fase 0 rules, the compliance flag, next_deadline_at and
+        # the fatal floor (every statement is a Cloud SQL round-trip, see
         # tests/services/test_roundtrips_per_case.py): the active rows drive
         # next_deadline_at, the no_cumplido ones drive the compliance flag and
-        # the "plazo fatal vencido sin escrito" rule.
+        # the "plazo fatal vencido sin escrito" rule, and the expired ones only
+        # the fatal floor (each consumer filters on status itself).
         actionable_rows = (
             db.query(CaseDeadline)
             .filter(
                 CaseDeadline.case_id == case.id,
-                CaseDeadline.status.in_(("active", "no_cumplido")),
+                CaseDeadline.status.in_(("active", "no_cumplido", "expired")),
                 CaseDeadline.deadline_type.in_(actionable_values),
             )
             .order_by(CaseDeadline.due_date.asc())
@@ -823,9 +950,13 @@ class DeadlineEngine:
         motivo: Optional[str] = None
         vencidos = [r for r in actionable_rows if _fase0.is_unreviewed_fatal_vencido(r, today)]
         reddening = [r for r in vencidos if _fase0.reddens(r, today)]
+        # S5: a fatal plazo due today, or lapsed without an escrito (expired, not yet
+        # closed as no_cumplido) within the same window, is a floor no liberación lowers.
+        due_today, overdue_sin_escrito = _fatal_floor_rows(actionable_rows, today)
         if semaforo != "gris":
-            if reddening:
-                last = max(reddening, key=lambda r: r.due_date)
+            lost = reddening or overdue_sin_escrito
+            if lost:
+                last = max(lost, key=lambda r: r.due_date)
                 motivo = _fase0.motivo_fatal_vencido(last.deadline_type, last.due_date)
             elif abandono and not case.terminada_en_sysgal:
                 motivo = _fase0.MOTIVO_ABANDONO
@@ -833,6 +964,12 @@ class DeadlineEngine:
 
         case.procedural_state = proc_state.value
         case.semaforo = cls._apply_semaforo_override(case, forced, movements)
+        # S5: the plazo fatal wins over any other state. A liberación is a tag here:
+        # it stays recorded but cannot lower a fatal plazo due today or lost without
+        # an escrito within the window. (``patrocinio_pendiente`` never reaches the
+        # colour at all.)
+        if semaforo != "gris" and (reddening or due_today or overdue_sin_escrito):
+            case.semaforo = "rojo"
         # A liberación override pins the colour (the reason no longer applies), and a
         # forced rojo is not "esperando al tribunal".
         case.semaforo_motivo = motivo if case.semaforo == forced else None
@@ -1092,7 +1229,29 @@ class DeadlineEngine:
         movement_id: Optional[int],
         acted_on: date,
     ) -> None:
-        row.verdict = verdict.value
+        DeadlineEngine._set_verdict(row, verdict.value, movement_id, acted_on)
+
+    @staticmethod
+    def _set_verdict(
+        row: CaseDeadline,
+        verdict: str,
+        movement_id: Optional[int],
+        acted_on: Optional[date],
+    ) -> None:
+        """Write the verdict columns only when the verdict CHANGED.
+
+        Re-stamping ``verdict_computed_at`` on an unchanged verdict turned every
+        recompute into an UPDATE of the row (the nightly sweep re-judges every
+        overdue plazo of every case), for no information.
+        """
+        if (
+            row.verdict_computed_at is not None
+            and row.verdict == verdict
+            and row.verdict_movement_id == movement_id
+            and row.verdict_acted_on == acted_on
+        ):
+            return
+        row.verdict = verdict
         row.verdict_movement_id = movement_id
         row.verdict_acted_on = acted_on
         row.verdict_computed_at = datetime.now(timezone.utc)
@@ -1152,10 +1311,7 @@ class DeadlineEngine:
             if result.verdict is None:
                 cls._clear_verdict(row)
                 return
-            row.verdict = result.verdict.value
-            row.verdict_movement_id = result.movement_id
-            row.verdict_acted_on = result.acted_on
-            row.verdict_computed_at = datetime.now(timezone.utc)
+            cls._set_verdict(row, result.verdict.value, result.movement_id, result.acted_on)
         except Exception as exc:
             logger.exception(
                 "verdict failed for case_id=%s deadline_type=%s: %s — skipping",
@@ -1354,6 +1510,37 @@ class DeadlineEngine:
     # ------------------------------------------------------------------
     # Semáforo computation
     # ------------------------------------------------------------------
+
+    @classmethod
+    def fatal_floor_for_case(cls, db: Session, case: Case, today: Optional[date] = None) -> bool:
+        """S5: True when the case's colour cannot go below ROJO, whatever the override.
+
+        The same floor ``recompute_case`` applies, from the rows already stored, for
+        writers that set a colour outside the engine (liberación approval). Gris cases
+        (non-civil, medida prejudicial, indeterminate / terminada) are exempt.
+        """
+        if (case.competencia or "").lower() != "civil" or is_medida_prejudicial(case.procedure):
+            return False
+        if case.procedural_state in (
+            ProceduralState.INDETERMINATE.value, ProceduralState.TERMINADA.value,
+        ):
+            return False
+        today = today or _today_chile()
+        _mandatory, actionable_values = actionable_sets(_firm_side(db, case))
+        rows = (
+            db.query(CaseDeadline)
+            .filter(
+                CaseDeadline.case_id == case.id,
+                CaseDeadline.status.in_(("active", "no_cumplido", "expired")),
+                CaseDeadline.deadline_type.in_(actionable_values),
+            )
+            .all()
+        )
+        reddening = [
+            r for r in rows
+            if _fase0.is_unreviewed_fatal_vencido(r, today) and _fase0.reddens(r, today)
+        ]
+        return _fatal_floor_applies(rows, reddening, today)
 
     @staticmethod
     def _apply_semaforo_override(

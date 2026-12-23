@@ -759,6 +759,44 @@ async def _publico_busquedas_job() -> None:
 PUBLICO_BUSQUEDAS_INTERVALO_MIN = 5
 
 
+async def _semaforo_recompute_job() -> None:
+    """APScheduler entry point (nightly, S5): recompute every active case's semaforo.
+
+    Engine only, never the PJUD: the stored colour is a function of the day, and a case
+    that did not sync would keep yesterday's. Runs off the event loop with its own
+    session. At most once per Chile day (``run_daily_recompute`` persists the day).
+    SAFE-FAIL: a failure is logged and retried on the next fire.
+    """
+    from app.services import semaforo_recompute
+
+    db = SessionLocal()
+    try:
+        today = _chile_now().date()
+        await asyncio.to_thread(semaforo_recompute.run_daily_recompute, db, today=today)
+    except Exception:
+        db.rollback()
+        logger.exception("Semaforo recompute diario failed (non-fatal)")
+    finally:
+        db.close()
+
+
+async def _semaforo_pendientes_job() -> None:
+    """APScheduler entry point (hourly 07:00-22:00 Chile, S5): send the semaforo_rojo
+    alerts of the cases the nightly sweep turned rojo. Nothing goes out at night
+    (``emit_pending_alerts`` also refuses before 07:00). Own session; SAFE-FAIL.
+    """
+    from app.services import semaforo_recompute
+
+    db = SessionLocal()
+    try:
+        await asyncio.to_thread(semaforo_recompute.emit_pending_alerts, db, now=_chile_now())
+    except Exception:
+        db.rollback()
+        logger.exception("Semaforo avisos diferidos failed (non-fatal)")
+    finally:
+        db.close()
+
+
 #: Exit code of the worker after an applied remote restart. Non-zero, so the station's
 #: launcher (scripts/station/run-worker.ps1) reports it and the scheduled task restarts it.
 ESTACION_REINICIO_EXIT_CODE = 3
@@ -2077,6 +2115,37 @@ def start_scheduler():
             name="Public on-request PJUD date searches",
             replace_existing=True,
             misfire_grace_time=PUBLICO_BUSQUEDAS_INTERVALO_MIN * 60,
+            coalesce=True,
+            max_instances=1,
+        )
+
+    # S5: nightly engine-only semaforo recompute (no PJUD) and its deferred alerts. ONLY on
+    # the VM worker, next to Cloud SQL: the flag is OFF by default and turned on only in
+    # docker-compose.qa.yml, and the station (PJUD_SCRAPING_ENABLED, it runs this same
+    # module far from the database) never registers it. Registered before the main sync
+    # job, which stays the last add_job call.
+    if settings.SEMAFORO_RECOMPUTE_DIARIO_ENABLED and not settings.PJUD_SCRAPING_ENABLED:
+        chile = ZoneInfo("America/Santiago")
+        scheduler.add_job(
+            _semaforo_recompute_job,
+            trigger=CronTrigger(
+                hour=settings.SEMAFORO_RECOMPUTE_DIARIO_HOUR, minute=0, timezone=chile,
+            ),
+            id="semaforo_recompute_diario",
+            name="Nightly semaforo recompute (engine only)",
+            replace_existing=True,
+            # A late fire (worker restarted at 04:00) still runs the same night/morning.
+            misfire_grace_time=6 * 3600,
+            coalesce=True,
+            max_instances=1,
+        )
+        scheduler.add_job(
+            _semaforo_pendientes_job,
+            trigger=CronTrigger(hour="7-22", minute=5, timezone=chile),
+            id="semaforo_rojo_pendientes",
+            name="Deferred semaforo_rojo alerts of the nightly sweep",
+            replace_existing=True,
+            misfire_grace_time=3600,
             coalesce=True,
             max_instances=1,
         )

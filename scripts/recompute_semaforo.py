@@ -27,10 +27,10 @@ _VENCIDO = "Plazo fatal vencido sin escrito"
 
 
 def compute_report(db, *, dry_run: bool) -> dict:
-    from sqlalchemy import event, or_
+    from sqlalchemy import event
 
-    from app.models.case import Case
     from app.services.deadline_engine import DeadlineEngine
+    from app.services.semaforo_recompute import candidate_case_ids, iter_case_batches
 
     def _no_commit(session):  # pragma: no cover - safety net
         if session.in_nested_transaction():
@@ -40,18 +40,8 @@ def compute_report(db, *, dry_run: bool) -> dict:
     if dry_run:
         event.listen(db, "before_commit", _no_commit)
 
-    ids = [
-        row[0]
-        for row in db.query(Case.id)
-        .filter(
-            Case.competencia == "civil",
-            # Detailed cases, plus never-detailed ones that already flag an available abandono
-            # (they must not stay green; the engine works from movements, not from the detail).
-            or_(Case.last_detail_checked_at.isnot(None), Case.abandono_disponible.is_(True)),
-        )
-        .order_by(Case.id)
-        .all()
-    ]
+    # Same selection and batching as the nightly sweep (app.services.semaforo_recompute).
+    ids = candidate_case_ids(db)
     before: Counter = Counter()
     after: Counter = Counter()
     report = {
@@ -59,8 +49,8 @@ def compute_report(db, *, dry_run: bool) -> dict:
         "abandono_verde_a_rojo": 0, "vencido_a_rojo": 0, "alerts_would_create": 0,
     }
     try:
-        for start in range(0, len(ids), BATCH_SIZE):
-            for case in db.query(Case).filter(Case.id.in_(ids[start:start + BATCH_SIZE])).all():
+        for batch in iter_case_batches(db, ids, BATCH_SIZE):
+            for case in batch:
                 old = case.semaforo
                 transition = DeadlineEngine.recompute_case(db, case)
                 new = case.semaforo

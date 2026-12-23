@@ -939,3 +939,54 @@ class TestOpportunities:
             next_review_at=TODAY + timedelta(days=8), semaforo="amarillo",
         )
         assert authed_client.get("/api/v1/calendar").json()["opportunities"] == []
+
+
+# ---------------------------------------------------------------------------
+# S5: one colour source — each plazo item carries the case's stored semaforo
+# ---------------------------------------------------------------------------
+
+
+class TestCaseSemaforoOnItems:
+    """The front paints a plazo with the CASE colour (``Case.semaforo``), never one
+    it computes from the dates, so a causa looks the same on every screen."""
+
+    @pytest.mark.parametrize("color", ["rojo", "amarillo", "verde", "gris"])
+    def test_item_carries_the_stored_case_semaforo(self, authed_client, db, lawyer, court, color):
+        c = _make_case(
+            db, lawyer, court, f"C-5{len(color)}0-2026",
+            next_deadline_at=TODAY + timedelta(days=1),
+            next_deadline_fatal=True,
+            semaforo=color,
+        )
+        item = next(
+            i for i in authed_client.get("/api/v1/calendar").json()["items"] if i["case_id"] == c.id
+        )
+        assert item["case_semaforo"] == color
+        # Additive: the existing field keeps its value.
+        assert item["semaforo"] == color
+
+    def test_overdue_item_carries_the_case_colour_not_a_date_colour(
+        self, authed_client, db, lawyer, court
+    ):
+        # A liberación can pin amarillo on a plazo whose date alone would say rojo.
+        c = _make_case(
+            db, lawyer, court, "C-5100-2026",
+            next_deadline_at=TODAY - timedelta(days=3),
+            next_deadline_fatal=False,
+            semaforo="amarillo",
+        )
+        item = next(
+            i for i in authed_client.get("/api/v1/calendar").json()["items"] if i["case_id"] == c.id
+        )
+        assert item["overdue"] is True
+        assert item["case_semaforo"] == "amarillo"
+
+    def test_case_semaforo_is_null_when_the_case_has_none(self, authed_client, db, lawyer, court):
+        c = _make_case(
+            db, lawyer, court, "C-5200-2026",
+            next_deadline_at=TODAY + timedelta(days=2),
+        )
+        item = next(
+            i for i in authed_client.get("/api/v1/calendar").json()["items"] if i["case_id"] == c.id
+        )
+        assert item["case_semaforo"] is None
