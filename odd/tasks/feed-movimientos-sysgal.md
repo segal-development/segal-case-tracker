@@ -32,8 +32,15 @@ When CASE detects a new PJUD movement, Sysgal pulls it every 10 min from `GET /a
   - S10.2 Only movements that belong to the feed: `es_historial` false and stored after `sysgal_feed_desde` (unset → nothing is re-emitted). Older ones never reached the feed.
   - S10.3 No re-emission when `case_id` is unchanged, becomes null, or the row is new without a match. Sysgal is idempotent by `movimiento_id`, so re-emitting an already-created movement only updates it.
   - S10.4 Count re-emitted movements in the sync stats (e.g. `reemitidos`), so the sync log shows it.
+- S11 — Re-emit when a causa LOSES its Sysgal link, with a reason (Marcelo approved 23/12 "SI"; contract agreed with Sysgal 23/12). Sysgal rules for an already-created movimiento_id: same sysgal_causa_id → update; different non-null → move the trámite; null → delete the trámite ONLY if `motivo_reemision` = "pierde_causa".
+  - S11.1 New feed item field `motivo_reemision`: "gana_causa" | "pierde_causa" | null (additive). Stored on the movement (new nullable column, Alembic migration) and served as stored.
+  - S11.2 In the causas sync (both `_upsert_causas` and the rematch path), when a SysgalCausa row's `case_id` changes from X (non-null) to null or to Y≠X, re-emit the feed movements of case X and its cuaderno siblings (same rol + court_id) with `motivo_reemision` = "pierde_causa". The S10 gain path (… → Y) sets "gana_causa" on Y's movements. If one movement gets both in the same sync, the last applied wins; document the order.
+  - S11.3 Every other re-emission (`mark_movement_content_updated`: late text, recomputed resumen) resets `motivo_reemision` to null. A movement's first emission has null.
+  - S11.4 Same feed scope as S10.2 (not historial, after `sysgal_feed_desde`; unset → nothing). Stats count `reemitidos_pierde` separately.
+  - S11.5 Update docs/sysgal-api-movimientos.md with the field, its values and Sysgal's three rules.
 
 ## Tasks
+- [ ] T7 — S11.1–S11.5: pierde_causa re-emission + motivo_reemision field, migration, docs, tests.
 - [ ] T6 — S10.1–S10.4: re-emit movements when a causa gains its Sysgal link, tests.
 - [ ] T5 — S9.1–S9.4: content-only resumen, plazo line, null without text, recompute script run, tests.
 - [x] T4 — S8.4: 30-day rule at insert + migration 112 backfill, tests.
