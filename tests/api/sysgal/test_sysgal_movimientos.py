@@ -735,3 +735,57 @@ def test_cuaderno_not_linked_when_sysgal_causa_rut_differs_even_if_case_ruts_mat
     by_case = {(i["causa_id"], i["sysgal_causa_id"]) for i in response.json()["items"]}
     assert (cuaderno.id, None) in by_case
 
+
+
+class _CausasClient:
+    """Fake Sysgal client for the causas sync: no usuarios, the given causas."""
+
+    def __init__(self, causas):
+        self._causas = list(causas)
+
+    def usuarios(self):
+        return []
+
+    def iter_causas(self, **_kwargs):
+        yield from self._causas
+
+
+def test_actualizado_cursor_serves_movements_again_when_their_causa_gains_its_link(client, db):
+    """S10: movements served "sin causa" come back with ``sysgal_causa_id`` once the sync links the causa."""
+    from typing import cast
+
+    from app.services import app_settings
+    from app.services.sysgal_causas import sync_sysgal_causas
+    from app.services.sysgal_client import SysgalCausaDTO, SysgalClient
+
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    activation = early.created_at - timedelta(hours=1)
+    app_settings.set_text(db, app_settings.KEY_SYSGAL_FEED_DESDE, activation.isoformat() + "+00:00")
+    db.commit()
+    app_settings.clear_sysgal_feed_desde_cache()
+    try:
+        params = {"cursor": "actualizado", "desde": _activation_cursor(db)}
+        first = client.get(URL, params=params, headers=_auth())
+        assert first.status_code == 200
+        assert {(i["movimiento_id"], i["sysgal_causa_id"]) for i in first.json()["items"]} == {
+            (early.id, None), (late.id, None), (today.id, None)
+        }
+        cursor = first.json()["next_cursor"]
+        assert client.get(URL, params={**params, "desde": cursor}, headers=_auth()).json()["items"] == []
+
+        causa = SysgalCausaDTO(sysgal_id=116704, rol="C-123-2026", tribunal="Juzgado de prueba",
+                               estado="activa")
+        stats = sync_sysgal_causas(db, cast(SysgalClient, _CausasClient([causa])), full=True)
+        assert stats["reemitidos"] == 3
+
+        replay = client.get(URL, params={**params, "desde": cursor}, headers=_auth())
+    finally:
+        app_settings.clear_sysgal_feed_desde_cache()
+
+    assert replay.status_code == 200
+    assert replay.json()["total"] == 3
+    assert {(i["movimiento_id"], i["sysgal_causa_id"]) for i in replay.json()["items"]} == {
+        (early.id, 116704), (late.id, 116704), (today.id, 116704)
+    }

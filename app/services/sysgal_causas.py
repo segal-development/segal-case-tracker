@@ -37,7 +37,7 @@ _CAUSA_FIELDS = (
 #: minutes and deadlocked with the station's writes; each batch is short and retried once (S9).
 CAUSAS_COMMIT_BATCH = 1000
 
-_STAT_KEYS = ("causas", "nuevas", "actualizadas", "calzadas", "sin_calce", "ambiguas")
+_STAT_KEYS = ("causas", "nuevas", "actualizadas", "calzadas", "sin_calce", "ambiguas", "reemitidos")
 
 
 def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) -> dict:
@@ -50,7 +50,7 @@ def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) ->
     now = datetime.utcnow()
     inputs_before, terminadas_before = load_sysgal_state(db)  # state before this sync
     stats = {"usuarios": 0, "causas": 0, "nuevas": 0, "actualizadas": 0,
-             "calzadas": 0, "sin_calce": 0, "ambiguas": 0, "reenlazadas": 0}
+             "calzadas": 0, "sin_calce": 0, "ambiguas": 0, "reenlazadas": 0, "reemitidos": 0}
 
     usuarios = list(client.usuarios())
     stats["usuarios"] = _commit_with_retry(db, lambda: _upsert_usuarios(db, usuarios, now))
@@ -75,7 +75,8 @@ def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) ->
             db.rollback()
             _cursor_tras_fallo(db, since)
         clear_case_scope_cache()  # belt and braces: ownership may now come from these links
-        stats["reenlazadas"] = _rematch_safely(db)
+        stats["reenlazadas"], reemitidos = _rematch_safely(db)
+        stats["reemitidos"] += reemitidos
         clear_case_scope_cache()
         _reclassify_changed(db, inputs_before, terminadas_before)
         # New/changed/relinked causas change which RUT is each case's client: refresh contrato_estado.
@@ -167,8 +168,10 @@ def _upsert_usuarios(db: Session, usuarios: list, now: datetime) -> int:
 def _upsert_causas(db: Session, dtos: Iterable, now: datetime) -> dict:
     """Upsert and (re)match one batch of causas (flush only); returns the batch's counts."""
     stats = dict.fromkeys(_STAT_KEYS, 0)
+    linked: set[int] = set()  # cases that gained a causa link in this batch (S10.1)
     for dto in dtos:
         row = db.query(SysgalCausa).filter_by(sysgal_id=dto.sysgal_id).one_or_none()
+        previous_case_id = row.case_id if row is not None else None
         if row is None:
             row = SysgalCausa(sysgal_id=dto.sysgal_id)
             db.add(row)
@@ -187,6 +190,8 @@ def _upsert_causas(db: Session, dtos: Iterable, now: datetime) -> dict:
         # Ambiguity is recorded in match_method (case_id stays NULL) so the report can count it.
         row.case_id = result.case_id
         row.match_method = AMBIGUA if result.status == AMBIGUA else result.method
+        if row.case_id is not None and row.case_id != previous_case_id:
+            linked.add(row.case_id)
         stats["causas"] += 1
         if result.status == CALZADA:
             stats["calzadas"] += 1
@@ -195,30 +200,73 @@ def _upsert_causas(db: Session, dtos: Iterable, now: datetime) -> dict:
         else:
             stats["sin_calce"] += 1
         db.flush()
+    stats["reemitidos"] = reemit_feed_movements(db, linked)
     return stats
 
 
-def _rematch_safely(db: Session) -> int:
+def reemit_feed_movements(db: Session, case_ids: Iterable[int]) -> int:
+    """S10: re-emit the Sysgal feed movements of cases that just gained their causa link.
+
+    Movements served while the case had no ``sysgal_causa_id`` reached Sysgal "sin causa"; moving
+    their ``actualizado_at`` (``mark_movement_content_updated``) makes ``cursor=actualizado`` serve
+    them again, now with the link. Covers the cases and their cuaderno siblings (same ROL and
+    court, the feed's sibling rule), only feed movements: not historial and stored at/after
+    ``sysgal_feed_desde`` (unset → nothing). Flush-level writes; the caller commits. Returns the count.
+    """
+    from app.models.movement import Movement, mark_movement_content_updated
+    from app.services import app_settings
+
+    case_ids = set(case_ids)
+    if not case_ids:
+        return 0
+    desde = app_settings.sysgal_feed_desde(db)
+    if desde is None:
+        return 0
+    linked, sibling = aliased(Case), aliased(Case)
+    siblings = {
+        sibling_id
+        for (sibling_id,) in db.query(sibling.id)
+        .join(linked, and_(sibling.rol == linked.rol, sibling.court_id == linked.court_id))
+        .filter(linked.id.in_(case_ids))
+    }
+    movement_ids = [
+        movement_id
+        for (movement_id,) in db.query(Movement.id).filter(
+            Movement.case_id.in_(case_ids | siblings),
+            Movement.es_historial.is_(False),
+            Movement.created_at >= desde,
+        )
+    ]
+    for movement_id in movement_ids:
+        mark_movement_content_updated(db, movement_id)
+    return len(movement_ids)
+
+
+def _rematch_safely(db: Session) -> tuple[int, int]:
     """Link active causas that are still unlinked (cases created after their first match).
 
+    Returns ``(reenlazadas, reemitidos)``: the newly linked cases' feed movements are re-emitted (S10).
     SAFE-FAIL: the causas data is already committed; a failure is logged and the next sync retries.
     """
     try:
-        report = rematch_unlinked(db)
+        linked: set[int] = set()
+        report = rematch_unlinked(db, linked_case_ids=linked)
+        reemitidos = reemit_feed_movements(db, linked)
         db.commit()
-        return report["reenlazadas"]
+        return report["reenlazadas"], reemitidos
     except Exception:
         db.rollback()
         logger.exception("Sysgal causas sync: re-match of unlinked causas failed (non-fatal)")
-        return 0
+        return 0, 0
 
 
-def rematch_unlinked(db: Session, dry_run: bool = False) -> dict:
+def rematch_unlinked(db: Session, dry_run: bool = False, linked_case_ids: set[int] | None = None) -> dict:
     """Run the matcher over every ACTIVE, non-eliminada causa with ``case_id IS NULL`` (bulk).
 
     Rows that already have a ``case_id`` are never read nor re-pointed. Writes (flush only, the
     caller commits) ``case_id``/``match_method`` of the rows that now match; ``dry_run`` writes nothing.
-    Returns counts only: ``candidatas``, ``reenlazadas``, ``ambiguas``, ``sin_calce``.
+    Returns counts only: ``candidatas``, ``reenlazadas``, ``ambiguas``, ``sin_calce``. When given,
+    ``linked_case_ids`` collects the case ids that gained a link (never filled on a dry run).
     """
     rows = (
         db.query(SysgalCausa)
@@ -237,6 +285,8 @@ def rematch_unlinked(db: Session, dry_run: bool = False) -> dict:
             report["reenlazadas"] += 1
             if not dry_run:
                 row.case_id, row.match_method = result.case_id, result.method
+                if linked_case_ids is not None and result.case_id is not None:
+                    linked_case_ids.add(result.case_id)
         elif result.status == AMBIGUA:
             report["ambiguas"] += 1
             if not dry_run:
