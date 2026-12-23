@@ -49,18 +49,30 @@ class Movement(Base):
     # ``SyncService._upsert_movement``; the Sysgal feed's ``cursor=actualizado``
     # excludes these rows (migration 111).
     es_historial = Column(Boolean, nullable=False, default=False, server_default=false())
+    # S11: why the movement was last re-emitted to the Sysgal feed: "gana_causa" or
+    # "pierde_causa" (its case gained / lost the Sysgal causa link), NULL on the first
+    # emission and after any other re-emission. Served as stored (migration 113). Set
+    # it only through ``mark_movement_content_updated``.
+    motivo_reemision = Column(String(20), nullable=True)
     
     # Relationships
     case = relationship("Case", back_populates="movements")
 
 
-def mark_movement_content_updated(db, movement_id: int) -> None:
-    """Record that a movement's derived content (text, summary...) changed.
+MOTIVO_GANA_CAUSA = "gana_causa"
+MOTIVO_PIERDE_CAUSA = "pierde_causa"
+
+
+def mark_movement_content_updated(db, movement_id: int, motivo_reemision: str | None = None) -> None:
+    """Record that a movement's derived content (text, summary, causa link...) changed.
 
     Moves ``Movement.actualizado_at`` to now (naive UTC) so the Sysgal feed
-    (``cursor=actualizado``) serves the movement once more. Does not commit:
-    the caller owns the transaction.
+    (``cursor=actualizado``) serves the movement once more, and stores why in
+    ``motivo_reemision`` in the same UPDATE. Only the causas sync passes a reason
+    (S10/S11); every other re-emission (late text, recomputed resumen) resets it
+    to NULL (S11.3). Does not commit: the caller owns the transaction.
     """
     db.query(Movement).filter(Movement.id == movement_id).update(
-        {Movement.actualizado_at: datetime.utcnow()}, synchronize_session=False
+        {Movement.actualizado_at: datetime.utcnow(), Movement.motivo_reemision: motivo_reemision},
+        synchronize_session=False,
     )

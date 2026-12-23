@@ -574,7 +574,7 @@ def test_default_feed_unchanged_except_new_resumen_field(client, db):
     assert response.status_code == 200
     items = response.json()["items"]
     assert [i["movimiento_id"] for i in items] == [late.id, early.id]
-    assert all(set(i) == _T1_ITEM_KEYS | {"resumen", "es_historial"} for i in items)
+    assert all(set(i) == _T1_ITEM_KEYS | {"resumen", "es_historial", "motivo_reemision"} for i in items)
     assert [i["resumen"] for i in items] == [late.resumen, None]
 
 
@@ -786,6 +786,72 @@ def test_actualizado_cursor_serves_movements_again_when_their_causa_gains_its_li
 
     assert replay.status_code == 200
     assert replay.json()["total"] == 3
-    assert {(i["movimiento_id"], i["sysgal_causa_id"]) for i in replay.json()["items"]} == {
-        (early.id, 116704), (late.id, 116704), (today.id, 116704)
+    assert {
+        (i["movimiento_id"], i["sysgal_causa_id"], i["motivo_reemision"]) for i in replay.json()["items"]
+    } == {
+        (early.id, 116704, "gana_causa"), (late.id, 116704, "gana_causa"), (today.id, 116704, "gana_causa")
+    }
+
+
+def test_actualizado_cursor_serves_movements_again_with_pierde_causa_when_their_causa_loses_its_link(
+    client, db
+):
+    """S11: X -> null. Sysgal deletes the trámite only because the replay carries "pierde_causa"."""
+    from typing import cast
+
+    from app.services import app_settings
+    from app.services.sysgal_causas import sync_sysgal_causas
+    from app.services.sysgal_client import SysgalCausaDTO, SysgalClient
+
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    db.add(SysgalCausa(sysgal_id=116704, rol="C-123-2026", rol_norm="C-123-2026", tribunal="Juzgado de prueba",
+                       case_id=early.case_id, eliminada=False, estado="activa"))
+    activation = early.created_at - timedelta(hours=1)
+    app_settings.set_text(db, app_settings.KEY_SYSGAL_FEED_DESDE, activation.isoformat() + "+00:00")
+    db.commit()
+    app_settings.clear_sysgal_feed_desde_cache()
+    try:
+        params = {"cursor": "actualizado", "desde": _activation_cursor(db)}
+        first = client.get(URL, params=params, headers=_auth())
+        assert first.status_code == 200
+        assert {
+            (i["movimiento_id"], i["sysgal_causa_id"], i["motivo_reemision"]) for i in first.json()["items"]
+        } == {(early.id, 116704, None), (late.id, 116704, None), (today.id, 116704, None)}
+        cursor = first.json()["next_cursor"]
+
+        # Sysgal corrected the causa's ROL: no CASE case matches it any more.
+        causa = SysgalCausaDTO(sysgal_id=116704, rol="C-999-2026", tribunal="Juzgado de prueba",
+                               estado="activa")
+        stats = sync_sysgal_causas(db, cast(SysgalClient, _CausasClient([causa])), full=True)
+        assert (stats["reemitidos"], stats["reemitidos_pierde"]) == (0, 3)
+
+        replay = client.get(URL, params={**params, "desde": cursor}, headers=_auth())
+    finally:
+        app_settings.clear_sysgal_feed_desde_cache()
+
+    assert replay.status_code == 200
+    assert replay.json()["total"] == 3
+    assert {
+        (i["movimiento_id"], i["sysgal_causa_id"], i["motivo_reemision"]) for i in replay.json()["items"]
+    } == {(early.id, None, "pierde_causa"), (late.id, None, "pierde_causa"), (today.id, None, "pierde_causa")}
+
+
+def test_items_carry_the_stored_motivo_reemision(client, db):
+    """S11.1: served as stored, in both feed modes; null on a first emission."""
+    _seed_key(db)
+    _seed(db)
+    early, late, today = _movements(db)
+    early.motivo_reemision = "pierde_causa"
+    late.motivo_reemision = "gana_causa"
+    db.commit()
+
+    by_update = client.get(URL, params={"cursor": "actualizado", "desde": _activation_cursor(db)}, headers=_auth())
+    default = client.get(URL, headers=_auth())
+
+    expected = {early.id: "pierde_causa", late.id: "gana_causa", today.id: None}
+    assert {i["movimiento_id"]: i["motivo_reemision"] for i in by_update.json()["items"]} == expected
+    assert {i["movimiento_id"]: i["motivo_reemision"] for i in default.json()["items"]} == {
+        early.id: "pierde_causa", late.id: "gana_causa"
     }

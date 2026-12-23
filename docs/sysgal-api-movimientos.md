@@ -26,7 +26,8 @@ Read-only, pull (Sysgal's cron, every 10 min). Auth: `X-API-Key` (same key as th
   extracted content. A text that leaves the `resumen` as it was, still `null` or the same
   content, does not bring it back. A movement whose `resumen` was already there when first
   read appears only once. A one-off recomputation of `resumen` (see below) also brings back,
-  once, only the movements whose `resumen` changed.
+  once, only the movements whose `resumen` changed. A movement also appears once more when its
+  case **gains or loses its Sysgal causa link** (see `motivo_reemision`).
   This mode **excludes a case's history** (`es_historial: true`, below): only movements detected
   as new are served, and `total` and `next_cursor` count only those.
 
@@ -58,7 +59,7 @@ items after `desde`.
    "documento_url": "https://...", "documento_ruta": "gs://...",
    "sysgal_causa_id": 102, "texto": "PODER JUDICIAL ... ",
    "resumen": "A lo principal, téngase por opuestas las excepciones; traslado al ejecutante para que las conteste dentro de quinto día.\nPlazo: dentro de quinto día",
-   "es_historial": false}]}
+   "es_historial": false, "motivo_reemision": null}]}
 ```
 
 New fields (present in every mode):
@@ -102,6 +103,27 @@ New fields (present in every mode):
   always `false`. The other modes still list them, with `es_historial: true`. Movements stored
   before this field existed are `false`, except those created from the `sysgal_feed_desde`
   activation onward in a case whose first movement is also from then on (marked `true`).
+- `motivo_reemision`: why the item is served again. `null` on its first emission and when it
+  reappears for any other reason (its text arrived, its `resumen` changed). Otherwise:
+  - `"gana_causa"`: the movement's case (or a cuaderno of the same ROL and court) just gained its
+    Sysgal causa link; `sysgal_causa_id` now carries it.
+  - `"pierde_causa"`: the movement's case (or a cuaderno of the same ROL and court) just lost the
+    Sysgal causa it was linked to (the causa now points at no case, or at another case).
+
+  Only movements already in this feed are re-emitted (not `es_historial`, detected from the
+  `sysgal_feed_desde` activation onward). If one CASE sync moves a movement both ways, CASE applies
+  the losses first and the gains last, so it arrives as `"gana_causa"` with its new
+  `sysgal_causa_id`. The value is stored and served as is, in every mode.
+
+### How Sysgal applies a reappearing `movimiento_id`
+
+For a `movimiento_id` it already created, Sysgal compares the item's `sysgal_causa_id` with the
+one it stored:
+
+1. Same `sysgal_causa_id` -> update the trámite.
+2. Different, non-null `sysgal_causa_id` -> move the trámite to that causa.
+3. `sysgal_causa_id` null -> delete the trámite **only** when `motivo_reemision` is
+   `"pierde_causa"`. A null with any other `motivo_reemision` never deletes.
 
 `movimiento_id` is stable and unique: it is the idempotency key. Times are naive UTC (as before).
 `documento_ruta` can be turned into a temporary URL with `GET /api/sysgal/v1/documentos/url?ruta=`.
