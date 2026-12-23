@@ -37,7 +37,9 @@ _CAUSA_FIELDS = (
 #: minutes and deadlocked with the station's writes; each batch is short and retried once (S9).
 CAUSAS_COMMIT_BATCH = 1000
 
-_STAT_KEYS = ("causas", "nuevas", "actualizadas", "calzadas", "sin_calce", "ambiguas", "reemitidos")
+_STAT_KEYS = (
+    "causas", "nuevas", "actualizadas", "calzadas", "sin_calce", "ambiguas", "reemitidos", "reemitidos_pierde",
+)
 
 
 def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) -> dict:
@@ -50,7 +52,8 @@ def sync_sysgal_causas(db: Session, client: SysgalClient, full: bool = False) ->
     now = datetime.utcnow()
     inputs_before, terminadas_before = load_sysgal_state(db)  # state before this sync
     stats = {"usuarios": 0, "causas": 0, "nuevas": 0, "actualizadas": 0,
-             "calzadas": 0, "sin_calce": 0, "ambiguas": 0, "reenlazadas": 0, "reemitidos": 0}
+             "calzadas": 0, "sin_calce": 0, "ambiguas": 0, "reenlazadas": 0, "reemitidos": 0,
+             "reemitidos_pierde": 0}
 
     usuarios = list(client.usuarios())
     stats["usuarios"] = _commit_with_retry(db, lambda: _upsert_usuarios(db, usuarios, now))
@@ -169,6 +172,7 @@ def _upsert_causas(db: Session, dtos: Iterable, now: datetime) -> dict:
     """Upsert and (re)match one batch of causas (flush only); returns the batch's counts."""
     stats = dict.fromkeys(_STAT_KEYS, 0)
     linked: set[int] = set()  # cases that gained a causa link in this batch (S10.1)
+    unlinked: set[int] = set()  # cases that lost one: X -> null or X -> Y (S11.2)
     for dto in dtos:
         row = db.query(SysgalCausa).filter_by(sysgal_id=dto.sysgal_id).one_or_none()
         previous_case_id = row.case_id if row is not None else None
@@ -192,6 +196,8 @@ def _upsert_causas(db: Session, dtos: Iterable, now: datetime) -> dict:
         row.match_method = AMBIGUA if result.status == AMBIGUA else result.method
         if row.case_id is not None and row.case_id != previous_case_id:
             linked.add(row.case_id)
+        if previous_case_id is not None and row.case_id != previous_case_id:
+            unlinked.add(previous_case_id)
         stats["causas"] += 1
         if result.status == CALZADA:
             stats["calzadas"] += 1
@@ -200,28 +206,64 @@ def _upsert_causas(db: Session, dtos: Iterable, now: datetime) -> dict:
         else:
             stats["sin_calce"] += 1
         db.flush()
-    stats["reemitidos"] = reemit_feed_movements(db, linked)
+    stats["reemitidos"], stats["reemitidos_pierde"] = reemit_link_changes(db, gained=linked, lost=unlinked)
     return stats
 
 
+def reemit_link_changes(db: Session, gained: Iterable[int], lost: Iterable[int]) -> tuple[int, int]:
+    """S10/S11: re-emit the feed movements of cases whose causa link changed in one batch.
+
+    ORDER (S11.2): losses first ("pierde_causa"), gains LAST ("gana_causa"), so a movement in both
+    sets (e.g. its case lost causa A and gained causa B, or a cuaderno sibling of both) ends with
+    "gana_causa": it is served with its new non-null ``sysgal_causa_id`` and Sysgal moves or updates
+    the trámite instead of deleting it. Across batches and the later rematch (gains only), the last
+    applied wins. Returns ``(reemitidos, reemitidos_pierde)``; a movement in both counts once, as a gain.
+    """
+    from app.models.movement import MOTIVO_GANA_CAUSA, MOTIVO_PIERDE_CAUSA
+
+    gana = _feed_movement_ids(db, gained)
+    pierde = _feed_movement_ids(db, lost)
+    _mark(db, pierde, MOTIVO_PIERDE_CAUSA)
+    _mark(db, gana, MOTIVO_GANA_CAUSA)
+    return len(gana), len(pierde - gana)
+
+
 def reemit_feed_movements(db: Session, case_ids: Iterable[int]) -> int:
-    """S10: re-emit the Sysgal feed movements of cases that just gained their causa link.
+    """S10: re-emit with "gana_causa" the Sysgal feed movements of cases that just gained their causa link.
 
     Movements served while the case had no ``sysgal_causa_id`` reached Sysgal "sin causa"; moving
     their ``actualizado_at`` (``mark_movement_content_updated``) makes ``cursor=actualizado`` serve
-    them again, now with the link. Covers the cases and their cuaderno siblings (same ROL and
-    court, the feed's sibling rule), only feed movements: not historial and stored at/after
-    ``sysgal_feed_desde`` (unset → nothing). Flush-level writes; the caller commits. Returns the count.
+    them again, now with the link. Flush-level writes; the caller commits. Returns the count.
     """
-    from app.models.movement import Movement, mark_movement_content_updated
+    from app.models.movement import MOTIVO_GANA_CAUSA
+
+    movement_ids = _feed_movement_ids(db, case_ids)
+    _mark(db, movement_ids, MOTIVO_GANA_CAUSA)
+    return len(movement_ids)
+
+
+def _mark(db: Session, movement_ids: set[int], motivo: str) -> None:
+    from app.models.movement import mark_movement_content_updated
+
+    for movement_id in sorted(movement_ids):
+        mark_movement_content_updated(db, movement_id, motivo_reemision=motivo)
+
+
+def _feed_movement_ids(db: Session, case_ids: Iterable[int]) -> set[int]:
+    """Feed movements of the cases and their cuaderno siblings (same ROL and court, the feed's sibling rule).
+
+    Only movements that reached the feed: not historial and stored at/after ``sysgal_feed_desde``
+    (unset → none, S10.2/S11.4).
+    """
+    from app.models.movement import Movement
     from app.services import app_settings
 
     case_ids = set(case_ids)
     if not case_ids:
-        return 0
+        return set()
     desde = app_settings.sysgal_feed_desde(db)
     if desde is None:
-        return 0
+        return set()
     linked, sibling = aliased(Case), aliased(Case)
     siblings = {
         sibling_id
@@ -229,23 +271,21 @@ def reemit_feed_movements(db: Session, case_ids: Iterable[int]) -> int:
         .join(linked, and_(sibling.rol == linked.rol, sibling.court_id == linked.court_id))
         .filter(linked.id.in_(case_ids))
     }
-    movement_ids = [
+    return {
         movement_id
         for (movement_id,) in db.query(Movement.id).filter(
             Movement.case_id.in_(case_ids | siblings),
             Movement.es_historial.is_(False),
             Movement.created_at >= desde,
         )
-    ]
-    for movement_id in movement_ids:
-        mark_movement_content_updated(db, movement_id)
-    return len(movement_ids)
+    }
 
 
 def _rematch_safely(db: Session) -> tuple[int, int]:
     """Link active causas that are still unlinked (cases created after their first match).
 
-    Returns ``(reenlazadas, reemitidos)``: the newly linked cases' feed movements are re-emitted (S10).
+    Returns ``(reenlazadas, reemitidos)``: the newly linked cases' feed movements are re-emitted with
+    "gana_causa" (S10). Only ``case_id IS NULL`` rows are read, so this path never loses a link (S11.2).
     SAFE-FAIL: the causas data is already committed; a failure is logged and the next sync retries.
     """
     try:

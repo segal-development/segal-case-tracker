@@ -50,6 +50,8 @@ class SysgalMovimientoItem(BaseModel):
     texto: Optional[str] = None
     resumen: Optional[str] = None
     es_historial: bool = False
+    # S11.1: why the item reappears: "gana_causa" | "pierde_causa" | null (served as stored).
+    motivo_reemision: Optional[Literal["gana_causa", "pierde_causa"]] = None
 
 
 class SysgalMovimientosResponse(BaseModel):
@@ -389,6 +391,7 @@ def list_previous_day_movements(
                 texto=_movement_text(movement_documents),
                 resumen=movement.resumen,
                 es_historial=bool(movement.es_historial),
+                motivo_reemision=movement.motivo_reemision,
             )
         )
 

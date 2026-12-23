@@ -77,7 +77,8 @@ class TestSync:
         stats = sync_sysgal_causas(db, client)
 
         assert stats == {"usuarios": 0, "causas": 2, "nuevas": 2, "actualizadas": 0,
-                         "calzadas": 1, "sin_calce": 1, "ambiguas": 0, "reenlazadas": 0, "reemitidos": 0}
+                         "calzadas": 1, "sin_calce": 1, "ambiguas": 0, "reenlazadas": 0, "reemitidos": 0,
+                         "reemitidos_pierde": 0}
         row = db.query(SysgalCausa).filter_by(sysgal_id=10).one()
         assert (row.case_id, row.match_method, row.rol_norm) == (case.id, "rol+tribunal", "C-100-2026")
         assert db.query(SysgalCausa).filter_by(sysgal_id=11).one().case_id is None

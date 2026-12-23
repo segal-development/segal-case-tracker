@@ -884,6 +884,22 @@ class TestMovementActualizadoAtOnTextArrival:
         assert movement.actualizado_at >= doc.text_extracted_at
 
     @pytest.mark.asyncio
+    async def test_text_reemission_resets_motivo_reemision(self, db, monkeypatch):
+        """S11.3: a later text update re-emits the movement with no reason (not a link change)."""
+        monkeypatch.setattr(
+            "app.services.pdf_text.extraer_texto_pdf", lambda _b: "Texto de la resolución"
+        )
+        movement, doc = _seed_movement_with_pending_doc(db)
+        movement.motivo_reemision = "pierde_causa"
+        db.commit()
+
+        await _download(db, doc)
+
+        db.refresh(movement)
+        assert movement.actualizado_at is not None
+        assert movement.motivo_reemision is None
+
+    @pytest.mark.asyncio
     async def test_empty_text_leaves_actualizado_at_null(self, db, monkeypatch):
         monkeypatch.setattr("app.services.pdf_text.extraer_texto_pdf", lambda _b: "")
         movement, doc = _seed_movement_with_pending_doc(db)
