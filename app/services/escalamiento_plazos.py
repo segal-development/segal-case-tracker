@@ -17,16 +17,18 @@ from typing import Iterable
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.deadlines_config import DEADLINE_LABELS, FATAL_DEADLINE_VALUES
+from app.core.deadlines_config import DEADLINE_LABELS
 from app.models.alert import Alert
 from app.models.case import Case
 from app.models.case_deadline import CaseDeadline
 from app.models.lawyer import Lawyer
+from app.services.plazos_vencidos import VENCIDOS_WINDOW_DAYS, needs_attention
 
 logger = logging.getLogger(__name__)
 
-#: A fatal plazo lost more than this many days ago no longer reddens the case (still listed).
-REDDEN_WINDOW_DAYS = 60
+#: A fatal plazo lost more than this many days ago no longer reddens the case,
+#: and is no longer a vencido (S1: one window, owned by ``plazos_vencidos``).
+REDDEN_WINDOW_DAYS = VENCIDOS_WINDOW_DAYS
 
 MOTIVO_ABANDONO = "Abandono disponible: presentar el escrito"
 ALERT_TYPE = "plazo_fatal_vencido_escalado"
@@ -39,14 +41,16 @@ def motivo_fatal_vencido(deadline_type: str, due: date) -> str:
 
 
 def is_unreviewed_fatal_vencido(row: CaseDeadline, today: date) -> bool:
-    """Fatal, ``no_cumplido``, already past due and not touched by a human."""
-    return (
-        row.status == "no_cumplido"
-        and row.deadline_type in FATAL_DEADLINE_VALUES
-        and row.marked_by is None
-        and row.marked_at is None
-        and row.due_date < today
-    )
+    """``plazos_vencidos.needs_attention``: an S1 vencido (verdict ``no_cumplido``,
+    a vencido type, due within the window) that no human has marked.
+
+    Never ``status == "no_cumplido"``: that status also marks plazos filed LATE
+    (L6). A human mark (even ``no_cumplido``) means reviewed: the plazo stays
+    listed and flagged, but is not escalated (L7). Ownership and the
+    superseded-successor rule are applied by the caller
+    (``plazos_vencidos.case_vencidos``).
+    """
+    return needs_attention(row, today)
 
 
 def reddens(row: CaseDeadline, today: date) -> bool:

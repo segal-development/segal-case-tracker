@@ -58,7 +58,8 @@ def world(db):
     _mv(db, ven, TODAY - relativedelta(months=14), "Tramitación", "Citación a oír sentencia")
     _mv(db, ven, TODAY - relativedelta(years=1), "Tramitación", "Dicta Sentencia Definitiva")
     db.add(CaseDeadline(case_id=ven.id, deadline_type="excepciones_8d", due_date=date(2026, 10, 19),
-                        triggered_at=date(2026, 10, 1), status="no_cumplido"))
+                        triggered_at=date(2026, 10, 1), status="no_cumplido",
+                        verdict="no_cumplido"))  # S1: never filed
     db.commit()
     return {"ab": ab, "ok": ok, "ven": ven}
 

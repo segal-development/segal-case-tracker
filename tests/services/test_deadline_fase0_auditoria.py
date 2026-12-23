@@ -84,10 +84,17 @@ def _recent_case(db, lawyer, court, rol="C-2-2026", **kw) -> Case:
     return c
 
 
-def _fatal_row(db, case, due: date, *, status="no_cumplido", marked=False, dtype=DeadlineType.EXCEPCIONES_8D):
+def _fatal_row(db, case, due: date, *, status="superseded", marked=False, dtype=DeadlineType.EXCEPCIONES_8D,
+               verdict="no_cumplido"):
+    """A lost fatal plazo under the S1 rule: verdict ``no_cumplido`` (never filed).
+
+    ``marked`` = a human CONFIRMED it as no_cumplido (L7): still a vencido, but
+    reviewed, so it neither reddens nor escalates.
+    """
     row = CaseDeadline(
         case_id=case.id, deadline_type=dtype.value, due_date=due,
-        triggered_at=due - timedelta(days=15), status=status,
+        triggered_at=due - timedelta(days=15), status="no_cumplido" if marked else status,
+        verdict=verdict, is_manual=True,
         marked_by=None, marked_at=datetime(2026, 11, 10) if marked else None,
     )
     db.add(row)
@@ -161,6 +168,17 @@ class TestS3FatalVencidoSinEscrito:
         DeadlineEngine.recompute_case(db, case)
         assert case.semaforo != "rojo"
         assert case.semaforo_motivo is None
+        # L7: reviewed, not forgotten: still a lost fatal plazo on the compliance axis.
+        assert case.plazo_fatal_incumplido is True
+
+    def test_filed_late_does_not_redden(self, db, lawyer, court):
+        """S1/L6: status no_cumplido + verdict fuera_de_plazo = the escrito WAS filed."""
+        case = _recent_case(db, lawyer, court)
+        _fatal_row(db, case, date(2026, 10, 19), status="no_cumplido", verdict="fuera_de_plazo")
+        DeadlineEngine.recompute_case(db, case)
+        assert case.semaforo != "rojo"
+        assert case.semaforo_motivo is None
+        assert case.plazo_fatal_incumplido is False
 
     def test_non_fatal_no_cumplido_does_not_redden(self, db, lawyer, court):
         case = _recent_case(db, lawyer, court)

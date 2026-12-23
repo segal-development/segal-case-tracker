@@ -146,7 +146,8 @@ def test_escrito_late_even_against_the_new_due_stays_a_miss(db):
     row = _row(db, case)
     assert (row.status, row.verdict) == ("no_cumplido", "fuera_de_plazo")
     assert row.due_date == date(2026, 9, 30)  # the miss is shown against the real due
-    assert case.plazo_fatal_incumplido is True
+    # S1 (L7): filed late = history, not a lost plazo: no compliance flag.
+    assert case.plazo_fatal_incumplido is False
     assert len(_rows(db, case)) == 1
 
 
@@ -332,7 +333,8 @@ def test_manual_or_auditor_marked_row_is_untouched(db, kind):
 
     row = _row(db, case)
     assert (row.status, row.verdict, row.due_date) == ("no_cumplido", "fuera_de_plazo", OLD_DUE)
-    assert case.plazo_fatal_incumplido is True
+    # S1 (L7): filed late = history, not a lost plazo: no compliance flag.
+    assert case.plazo_fatal_incumplido is False
 
 
 def test_auditor_cumplido_row_keeps_its_due_date(db):
@@ -363,7 +365,8 @@ def test_miss_without_a_requerimiento_stays_a_miss(db):
 
     row = _row(db, case)
     assert (row.status, row.verdict, row.due_date) == ("no_cumplido", "fuera_de_plazo", OLD_DUE)
-    assert case.plazo_fatal_incumplido is True
+    # S1 (L7): filed late = history, not a lost plazo: no compliance flag.
+    assert case.plazo_fatal_incumplido is False
     assert len(_rows(db, case)) == 1
 
 

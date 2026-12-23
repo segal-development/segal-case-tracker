@@ -111,7 +111,8 @@ def test_movement_after_due_and_late_escrito_stays_a_miss(db):
     assert (row.status, row.verdict) == ("no_cumplido", "fuera_de_plazo")
     assert row.verdict_acted_on == LATE_ESCRITO
     assert row.verdict_movement_id is None
-    assert case.plazo_fatal_incumplido is True
+    # S1 (L7): filed late = history, not a lost plazo: no compliance flag.
+    assert case.plazo_fatal_incumplido is False
 
 
 def test_on_time_escrito_wins_over_a_later_movement(db):
@@ -185,7 +186,8 @@ def test_annulled_movement_is_not_evidence_of_being_on_time(db):
 
     row = _row(db, case)
     assert (row.status, row.verdict) == ("no_cumplido", "fuera_de_plazo")
-    assert case.plazo_fatal_incumplido is True
+    # S1 (L7): filed late = history, not a lost plazo: no compliance flag.
+    assert case.plazo_fatal_incumplido is False
 
 
 # -- S4: the closed production row is revisited on the next recompute ------------
@@ -218,7 +220,8 @@ def test_engine_miss_row_stays_a_miss_when_all_evidence_is_late(db):
     row = _row(db, case)
     assert (row.status, row.verdict) == ("no_cumplido", "fuera_de_plazo")
     assert row.verdict_acted_on == LATE_ESCRITO
-    assert case.plazo_fatal_incumplido is True
+    # S1 (L7): filed late = history, not a lost plazo: no compliance flag.
+    assert case.plazo_fatal_incumplido is False
 
 
 def test_fixed_row_is_stable_on_a_second_recompute(db):
@@ -258,7 +261,8 @@ def test_manual_or_auditor_marked_row_is_untouched(db, kind):
     row = _row(db, case)
     assert (row.status, row.verdict) == ("no_cumplido", "fuera_de_plazo")
     assert row.verdict_acted_on == LATE_ESCRITO
-    assert case.plazo_fatal_incumplido is True
+    # S1 (L7): filed late = history, not a lost plazo: no compliance flag.
+    assert case.plazo_fatal_incumplido is False
 
 
 def test_auditor_no_cumplido_without_a_verdict_is_untouched(db):

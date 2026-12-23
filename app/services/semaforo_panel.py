@@ -6,10 +6,12 @@ Two groups, both restricted to the firm's OWN fatal plazos:
   ``deadline_semaforo.assess``; a plazo whose assessment has no level (or no
   semaforo at all, e.g. ``apelacion_5d``) is left out instead of being painted
   with a rule invented here.
-* ``vencidos``: plazos that expired with the firm not having acted, selected by
-  ``semaforo_alerts.expired_unfiled_deadlines`` (same verdict, window and
-  case filter as the expired-notice alerts). They carry no level: their colour
-  is not a semaforo reading, the screen shows them as expired.
+* ``vencidos``: fatal plazos expired with NO escrito filed, from
+  ``plazos_vencidos`` (the single S1 rule every screen uses). They carry no
+  level: their colour is not a semaforo reading, the screen shows them as
+  expired.
+* ``fuera_de_plazo``: plazos whose escrito WAS filed, late. History, never
+  pending; same service, same filters.
 
 Nothing is written: no alerts, no emails. The creation paths stay in
 ``semaforo_alerts``.
@@ -40,7 +42,6 @@ from app.services.sysgal_cuotas import EstadoPago, estado_pago_por_case
 from app.services.semaforo_alerts import (
     _confirmed_term,
     _is_ours,
-    expired_unfiled_deadlines,
 )
 
 
@@ -78,6 +79,9 @@ class PanelRow:
     #: filed, late. Showing both as "sin presentar" tells a lawyer he never
     #: filed something he filed, which is how the panel loses its credibility.
     verdict: Optional[str] = None
+    #: ``vencidos`` / ``fuera_de_plazo`` only: a human already marked the plazo
+    #: (reviewed). Still listed; it no longer forces rojo nor escalates (L7).
+    revisado: bool = False
     #: Sysgal payment state of the case's client (display only); None = no Sysgal causa.
     estado_pago: Optional[EstadoPago] = None
 
@@ -86,6 +90,8 @@ class PanelRow:
 class Panel:
     por_vencer: List[PanelRow]
     vencidos: List[PanelRow]
+    #: Filed late: history, never pending (S1).
+    fuera_de_plazo: List[PanelRow] = field(default_factory=list)
 
 
 def _readings(a: Optional[Assessment]) -> List[ReadingRow]:
@@ -197,28 +203,22 @@ def _por_vencer(db: Session, today: date, case_ids: Optional[Collection[int]]) -
     return _collapse_same_case(rows)
 
 
-def _vencidos(db: Session, today: date, case_ids: Optional[Collection[int]]) -> List[PanelRow]:
-    rows: List[PanelRow] = []
-    for dl in expired_unfiled_deadlines(db, today):
-        if case_ids is not None and dl.case_id not in case_ids:
-            continue
-        case = db.get(Case, dl.case_id)
-        if case is None or _is_terminated(case) or not _is_ours(db, case, dl, today):
-            continue
-        a = assess(dl.deadline_type, dl.triggered_at, today, _confirmed_term(dl))
-        rows.append(_row(db, dl, case, today, a, None, dl.due_date, verdict=dl.verdict))
-    rows.sort(key=lambda r: (r.due_date, r.deadline_id), reverse=True)
-    return _collapse_same_case(rows)
-
-
 def build_panel(
     db: Session, today: date, case_ids: Optional[Collection[int]] = None
 ) -> Panel:
     """The panel as of ``today``. ``case_ids`` None = the whole firm."""
+    # Imported here: plazos_vencidos builds its rows with this module's helpers.
+    from app.services.plazos_vencidos import plazos_vencidos
+
     por_vencer = _por_vencer(db, today, case_ids)
-    vencidos = _vencidos(db, today, case_ids)
-    # One batch for every row of both groups.
-    pagos = estado_pago_por_case(db, {r.case_id for r in por_vencer + vencidos})
-    for r in por_vencer + vencidos:
+    expired = plazos_vencidos(db, today, case_ids)
+    rows = por_vencer + expired.vencidos + expired.fuera_de_plazo
+    # One batch for every row of every group.
+    pagos = estado_pago_por_case(db, {r.case_id for r in rows})
+    for r in rows:
         r.estado_pago = pagos.get(r.case_id)
-    return Panel(por_vencer=por_vencer, vencidos=vencidos)
+    return Panel(
+        por_vencer=por_vencer,
+        vencidos=expired.vencidos,
+        fuera_de_plazo=expired.fuera_de_plazo,
+    )
