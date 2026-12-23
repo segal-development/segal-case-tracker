@@ -113,6 +113,24 @@ def get_text(
     return row.value if row is not None and isinstance(row.value, str) else default
 
 
+def ensure_text(db: Session, key: str, default: str = "") -> None:
+    """Insert-if-absent of a text setting, COMMITTED on its own.
+
+    Gives ``get_text(..., for_update=True)`` a row to lock, so a check-and-set on
+    the key is atomic even the first time. A concurrent insert of the same key
+    loses on the unique constraint and is simply rolled back.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    if db.query(AppTextSetting.id).filter_by(key=key).first() is not None:
+        return
+    db.add(AppTextSetting(key=key, value=default))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+
 def set_text(db: Session, key: str, value: str) -> None:
     """Upsert without committing; the caller owns the transaction."""
     row = db.query(AppTextSetting).filter_by(key=key).first()

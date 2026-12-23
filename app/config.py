@@ -440,7 +440,9 @@ class Settings(BaseSettings):
 
     # S5: nightly engine-only recompute of the stored semaforo (no PJUD). The colour is a
     # function of the day, so a case that did not sync would keep yesterday's colour.
-    SEMAFORO_RECOMPUTE_DIARIO_ENABLED: bool = True
+    # OFF by default: only the VM worker (next to Cloud SQL) turns it on, via
+    # docker-compose.qa.yml. The station never runs it (see sync_scheduler).
+    SEMAFORO_RECOMPUTE_DIARIO_ENABLED: bool = False
     SEMAFORO_RECOMPUTE_DIARIO_HOUR: int = Field(default=4, ge=0, le=23)  # Chile time
 
     # Competencias the scheduled worker syncs (CSV). The firm only handles

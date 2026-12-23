@@ -103,7 +103,13 @@ def _apply(db: Session, r: LiberacionRequest, approver_name: Optional[str]) -> N
     case.semaforo_override = r.target_semaforo
     case.semaforo_override_at = now
     case.semaforo_override_by = approver_name
-    case.semaforo = r.target_semaforo  # reflect immediately
+    # Reflect immediately, through the same S5 floor the engine applies: the plazo
+    # fatal wins, so a liberación is kept as the override tag but never lowers a fatal
+    # plazo due today (or lost without an escrito) below rojo.
+    from app.services.deadline_engine import DeadlineEngine
+
+    floor = DeadlineEngine.fatal_floor_for_case(db, case)
+    case.semaforo = "rojo" if floor else r.target_semaforo
 
 
 def _notify_requester(db: Session, r: LiberacionRequest, actor: Lawyer, approved: bool) -> None:

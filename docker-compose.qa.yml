@@ -75,6 +75,9 @@ services:
       # Daily Sysgal cuotas copy (feeds the estado de pago badges). bloqueado_por_mora for ITDS
       # stays OFF via the goals switch sysgal_bloqueo_por_mora_activo.
       - SYSGAL_CUOTAS_SYNC_ENABLED=true
+      # S5: nightly engine-only semaforo recompute (04:00 Chile) and its deferred
+      # semaforo_rojo alerts (07:00-22:00). Here and only here: next to Cloud SQL.
+      - SEMAFORO_RECOMPUTE_DIARIO_ENABLED=true
       # El scraping de PJUD lo hace la ESTACION (un Mac en red residencial), no
       # esta VM. Desde la IP de GCP, Shape rechaza la sesion restaurada y cada
       # ciclo terminaba `{'synced': 0, 'skipped': 11, 'failed': 12}`, con dos
