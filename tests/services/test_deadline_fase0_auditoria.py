@@ -168,13 +168,15 @@ class TestS3FatalVencidoSinEscrito:
         DeadlineEngine.recompute_case(db, case)
         assert case.semaforo != "rojo"
 
-    def test_override_wins_over_fatal_vencido(self, db, lawyer, court):
+    def test_fatal_vencido_wins_over_override(self, db, lawyer, court):
+        # S5 (prioridad 1): the plazo fatal wins; a liberación is a tag, never the colour.
         case = _recent_case(db, lawyer, court, semaforo_override="verde",
                             semaforo_override_at=datetime(2026, 11, 1), semaforo_override_by="x")
         _fatal_row(db, case, date(2026, 10, 19))
         DeadlineEngine.recompute_case(db, case)
-        assert case.semaforo == "verde"
-        assert case.semaforo_motivo is None
+        assert case.semaforo == "rojo"
+        assert case.semaforo_motivo.startswith("Plazo fatal vencido sin escrito: ")
+        assert case.semaforo_override == "verde"
 
     def test_fatal_vencido_reason_wins_over_abandono(self, db, lawyer, court):
         case = _abandono_case(db, lawyer, court)

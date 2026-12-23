@@ -438,6 +438,11 @@ class Settings(BaseSettings):
     SYNC_INTERVAL_HOURS: int = 4            # Hours between scheduled sync runs
     MAX_DATA_AGE_HOURS: int = 4             # Hours after which cached data is considered stale
 
+    # S5: nightly engine-only recompute of the stored semaforo (no PJUD). The colour is a
+    # function of the day, so a case that did not sync would keep yesterday's colour.
+    SEMAFORO_RECOMPUTE_DIARIO_ENABLED: bool = True
+    SEMAFORO_RECOMPUTE_DIARIO_HOUR: int = Field(default=4, ge=0, le=23)  # Chile time
+
     # Competencias the scheduled worker syncs (CSV). The firm only handles
     # juicio-ejecutivo DEFENSE (civil), so laboral/penal are wasted PJUD
     # requests and extra Shape exposure. Default civil-only; override via env

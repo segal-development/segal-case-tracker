@@ -55,6 +55,10 @@ class CalendarItemResponse(BaseModel):
     caratulado: str
     court_name: Optional[str] = None
     semaforo: Optional[str] = None
+    # S5 single colour source: the case's stored ``Case.semaforo`` (the engine's
+    # colour, with the fatal plazo winning over liberación / patrocinio). Clients
+    # paint the plazo with THIS, never with a colour derived from its dates.
+    case_semaforo: Optional[str] = None
     fatal: Optional[bool] = None
     label: Optional[str] = None
     # Machine-readable plazo type (``DeadlineType.value``), so a client can decide
@@ -322,6 +326,7 @@ async def get_calendar(
                         caratulado=caratulado,
                         court_name=court_name,
                         semaforo=case.semaforo,
+                        case_semaforo=case.semaforo,
                         fatal=bool(case.next_deadline_fatal),
                         label=_label_of(deadline_types.get(case.id)),
                         deadline_type=deadline_types.get(case.id),

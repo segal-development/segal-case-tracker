@@ -106,6 +106,43 @@ def _today_chile() -> date:
     """
     return datetime.now(_CHILE_TZ).date()
 
+
+#: Verdicts that mean the firm did NOT file the escrito (``None`` = not judged yet).
+_SIN_ESCRITO_VERDICTS = (None, Verdict.NO_CUMPLIDO.value)
+
+
+def _fatal_floor_applies(rows: Iterable[CaseDeadline], reddening: Iterable[CaseDeadline], today: date) -> bool:
+    """S5: a fatal plazo of the firm forces ROJO, over any liberación override.
+
+    ``rows`` are the case's per-side actionable rows (active / no_cumplido /
+    expired); ``reddening`` the Fase 0 lost fatal plazos within the window
+    (``_fase0.reddens``). True when:
+
+    * a colour-eligible fatal plazo is still active and due today or overdue; or
+    * one lapsed WITHOUT an escrito (verdict ``no_cumplido`` or not judged), is
+      untouched by a human and lies within the same 60-day window; or
+    * a Fase 0 lost fatal plazo reddens the case.
+
+    The appeal window (``SEMAFORO_EXCLUDED_VALUES``) never colours, so it is out.
+    """
+    if any(True for _ in reddening):
+        return True
+    for row in rows:
+        if row.deadline_type not in FATAL_DEADLINE_VALUES or row.deadline_type in SEMAFORO_EXCLUDED_VALUES:
+            continue
+        if row.due_date > today or not _fase0.reddens(row, today):
+            continue
+        if row.status == "active" and row.due_date == today:
+            return True
+        if (
+            row.status in ("active", "expired")
+            and row.verdict in _SIN_ESCRITO_VERDICTS
+            and row.marked_by is None
+            and row.marked_at is None
+        ):
+            return True
+    return False
+
 # Semáforo thresholds (in días hábiles)
 _SEMAFORO_ROJO_MAX = 1    # ≤ 1 → ROJO (0 or negative also ROJO)
 _SEMAFORO_AMARILLO_MAX = 5  # 2–5 → AMARILLO; >5 → VERDE
@@ -801,16 +838,17 @@ class DeadlineEngine:
         prescripcion_cumplida, prescripcion_fecha = _compute_prescripcion(case, today, movements)
 
         # Step 8: write denormalized Case columns.
-        # ONE query serves the Fase 0 rules, the compliance flag and next_deadline_at
-        # (every statement is a Cloud SQL round-trip, see
+        # ONE query serves the Fase 0 rules, the compliance flag, next_deadline_at and
+        # the fatal floor (every statement is a Cloud SQL round-trip, see
         # tests/services/test_roundtrips_per_case.py): the active rows drive
         # next_deadline_at, the no_cumplido ones drive the compliance flag and
-        # the "plazo fatal vencido sin escrito" rule.
+        # the "plazo fatal vencido sin escrito" rule, and the expired ones only
+        # the fatal floor (each consumer filters on status itself).
         actionable_rows = (
             db.query(CaseDeadline)
             .filter(
                 CaseDeadline.case_id == case.id,
-                CaseDeadline.status.in_(("active", "no_cumplido")),
+                CaseDeadline.status.in_(("active", "no_cumplido", "expired")),
                 CaseDeadline.deadline_type.in_(actionable_values),
             )
             .order_by(CaseDeadline.due_date.asc())
@@ -833,6 +871,12 @@ class DeadlineEngine:
 
         case.procedural_state = proc_state.value
         case.semaforo = cls._apply_semaforo_override(case, forced, movements)
+        # S5: the plazo fatal wins over any other state. A liberación is a tag here:
+        # it stays recorded but cannot lower a fatal plazo due today or lost without
+        # an escrito within the window. (``patrocinio_pendiente`` never reaches the
+        # colour at all.)
+        if semaforo != "gris" and _fatal_floor_applies(actionable_rows, reddening, today):
+            case.semaforo = "rojo"
         # A liberación override pins the colour (the reason no longer applies), and a
         # forced rojo is not "esperando al tribunal".
         case.semaforo_motivo = motivo if case.semaforo == forced else None

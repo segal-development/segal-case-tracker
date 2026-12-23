@@ -759,6 +759,27 @@ async def _publico_busquedas_job() -> None:
 PUBLICO_BUSQUEDAS_INTERVALO_MIN = 5
 
 
+async def _semaforo_recompute_job() -> None:
+    """APScheduler entry point (nightly, S5): recompute every active case's semaforo.
+
+    Engine only, never the PJUD: the stored colour is a function of the day, and a case
+    that did not sync would keep yesterday's. Runs off the event loop with its own
+    session. At most once per Chile day (``run_daily_recompute`` persists the day).
+    SAFE-FAIL: a failure is logged and retried on the next fire.
+    """
+    from app.services import semaforo_recompute
+
+    db = SessionLocal()
+    try:
+        today = _chile_now().date()
+        await asyncio.to_thread(semaforo_recompute.run_daily_recompute, db, today=today)
+    except Exception:
+        db.rollback()
+        logger.exception("Semaforo recompute diario failed (non-fatal)")
+    finally:
+        db.close()
+
+
 #: Exit code of the worker after an applied remote restart. Non-zero, so the station's
 #: launcher (scripts/station/run-worker.ps1) reports it and the scheduled task restarts it.
 ESTACION_REINICIO_EXIT_CODE = 3
@@ -2077,6 +2098,24 @@ def start_scheduler():
             name="Public on-request PJUD date searches",
             replace_existing=True,
             misfire_grace_time=PUBLICO_BUSQUEDAS_INTERVALO_MIN * 60,
+            coalesce=True,
+            max_instances=1,
+        )
+
+    # S5: nightly engine-only semaforo recompute (no PJUD), in every process that runs the
+    # scheduler. Registered before the main sync job, which stays the last add_job call.
+    if settings.SEMAFORO_RECOMPUTE_DIARIO_ENABLED:
+        scheduler.add_job(
+            _semaforo_recompute_job,
+            trigger=CronTrigger(
+                hour=settings.SEMAFORO_RECOMPUTE_DIARIO_HOUR, minute=0,
+                timezone=ZoneInfo("America/Santiago"),
+            ),
+            id="semaforo_recompute_diario",
+            name="Nightly semaforo recompute (engine only)",
+            replace_existing=True,
+            # A late fire (worker restarted at 04:00) still runs the same night/morning.
+            misfire_grace_time=6 * 3600,
             coalesce=True,
             max_instances=1,
         )
