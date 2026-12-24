@@ -58,6 +58,7 @@ from app.models.case_escrito import CaseEscrito
 from app.models.movement import Movement
 from app.services.business_days import add_business_days, count_business_days_remaining
 from app.services import escalamiento_plazos as _fase0
+from app.services.plazos_vencidos import VENCIDO_TYPES, case_vencidos, human_marked
 from app.services.deadline_verdict import (
     DETECTORS,
     Verdict,
@@ -206,6 +207,17 @@ def _fatal_floor_rows(
         ):
             overdue.append(row)
     return due_today, overdue
+
+
+_ACTIONABLE_STATUSES = ("active", "no_cumplido", "expired")
+
+
+def _actionable_only(
+    rows: Iterable[CaseDeadline], actionable_values: Iterable[str]
+) -> list[CaseDeadline]:
+    """The per-side actionable rows (active / no_cumplido / expired) among ``rows``."""
+    values = frozenset(actionable_values)
+    return [r for r in rows if r.status in _ACTIONABLE_STATUSES and r.deadline_type in values]
 
 
 def _fatal_floor_applies(rows: Iterable[CaseDeadline], reddening: Iterable[CaseDeadline], today: date) -> bool:
@@ -931,25 +943,28 @@ class DeadlineEngine:
         # the fatal floor (every statement is a Cloud SQL round-trip, see
         # tests/services/test_roundtrips_per_case.py): the active rows drive
         # next_deadline_at, the no_cumplido ones drive the compliance flag and
-        # the "plazo fatal vencido sin escrito" rule, and the expired ones only
-        # the fatal floor (each consumer filters on status itself).
-        actionable_rows = (
-            db.query(CaseDeadline)
-            .filter(
-                CaseDeadline.case_id == case.id,
-                CaseDeadline.status.in_(("active", "no_cumplido", "expired")),
-                CaseDeadline.deadline_type.in_(actionable_values),
-            )
-            .order_by(CaseDeadline.due_date.asc())
-            .all()
-        )
+        # the expired ones only the fatal floor (each consumer filters on status
+        # itself). The same query also brings every row of the S1 vencido types
+        # (any status: a superseded one can be the lost plazo, an open one its
+        # successor), which drive the compliance flag and the "plazo fatal vencido
+        # sin escrito" rule through ``plazos_vencidos.case_vencidos``.
+        case_rows = cls._case_rows_for_decision(db, case.id, actionable_values)
+        actionable_rows = _actionable_only(case_rows, actionable_values)
 
         # Fase 0 (auditoría): a case is never "al día" with an abandono available, nor
-        # with a fatal plazo lost (unreviewed, <= 60 days) — forced rojo with a reason.
-        # Gris cases (indeterminate / terminada) and terminada_en_sysgal abandono are exempt.
+        # with a fatal plazo lost that nobody reviewed (S1 vencido: no escrito, <= 60
+        # days, no human mark) — forced rojo with a reason. Gris cases (indeterminate /
+        # terminada) and terminada_en_sysgal abandono are exempt.
         motivo: Optional[str] = None
-        vencidos = [r for r in actionable_rows if _fase0.is_unreviewed_fatal_vencido(r, today)]
-        reddening = [r for r in vencidos if _fase0.reddens(r, today)]
+        vencidos = (
+            case_vencidos(case_rows, today, side, movements)
+            if case.status == "active" and proc_state != ProceduralState.TERMINADA
+            else []
+        )
+        # L7: a human mark (even no_cumplido) means reviewed. The plazo stays a
+        # vencido (list + compliance flag) but no longer reddens nor escalates.
+        unreviewed = [r for r in vencidos if not human_marked(r)]
+        reddening = [r for r in unreviewed if _fase0.reddens(r, today)]
         # S5: a fatal plazo due today, or lapsed without an escrito (expired, not yet
         # closed as no_cumplido) within the same window, is a floor no liberación lowers.
         due_today, overdue_sin_escrito = _fatal_floor_rows(actionable_rows, today)
@@ -981,10 +996,10 @@ class DeadlineEngine:
         # S4: one escalation alert per lost fatal plazo (idempotent). Safe-fail: an alert
         # problem must never break the deadline computation that already succeeded.
         case._fase0_escalations = 0
-        if vencidos:
+        if unreviewed:
             try:
                 with db.begin_nested():
-                    case._fase0_escalations = _fase0.escalate_fatal_vencidos(db, case, vencidos, today)
+                    case._fase0_escalations = _fase0.escalate_fatal_vencidos(db, case, unreviewed, today)
             except Exception:
                 logger.exception("fase0 escalation failed for case_id=%s", case.id)
 
@@ -997,10 +1012,8 @@ class DeadlineEngine:
         # Compliance axis: a lost FATAL plazo leaves the active set, so the
         # semáforo cannot show it; this flag keeps it visible. Recomputed every
         # time (never accumulated): an auditor correcting the row clears it.
-        case.plazo_fatal_incumplido = any(
-            r.status == "no_cumplido" and r.deadline_type in FATAL_DEADLINE_VALUES
-            for r in actionable_rows
-        )
+        # S1: the flag is "this case has a vencido", the same rule as the list.
+        case.plazo_fatal_incumplido = bool(vencidos)
         case.next_deadline_at = None
         case.next_deadline_fatal = False
         for row in active_actionable:
@@ -1526,21 +1539,47 @@ class DeadlineEngine:
         ):
             return False
         today = today or _today_chile()
-        _mandatory, actionable_values = actionable_sets(_firm_side(db, case))
-        rows = (
+        side = _firm_side(db, case)
+        _mandatory, actionable_values = actionable_sets(side)
+        case_rows = cls._case_rows_for_decision(db, case.id, actionable_values)
+
+        def _movements() -> list:
+            return (
+                db.query(Movement)
+                .filter(Movement.case_id == case.id)
+                .order_by(Movement.movement_date.asc(), Movement.id.asc())
+                .all()
+            )
+
+        vencidos = (
+            case_vencidos(case_rows, today, side, _movements)
+            if case.status == "active" else []
+        )
+        # L7: reviewed (human-marked) vencidos never hold the floor.
+        reddening = [r for r in vencidos if not human_marked(r) and _fase0.reddens(r, today)]
+        return _fatal_floor_applies(_actionable_only(case_rows, actionable_values), reddening, today)
+
+    @staticmethod
+    def _case_rows_for_decision(
+        db: Session, case_id: int, actionable_values: Iterable[str]
+    ) -> list[CaseDeadline]:
+        """ONE query: the actionable rows (active / no_cumplido / expired) plus every
+        row of the S1 vencido types, any status. Split with ``_actionable_only``."""
+        return (
             db.query(CaseDeadline)
             .filter(
-                CaseDeadline.case_id == case.id,
-                CaseDeadline.status.in_(("active", "no_cumplido", "expired")),
-                CaseDeadline.deadline_type.in_(actionable_values),
+                CaseDeadline.case_id == case_id,
+                or_(
+                    and_(
+                        CaseDeadline.status.in_(("active", "no_cumplido", "expired")),
+                        CaseDeadline.deadline_type.in_(list(actionable_values)),
+                    ),
+                    CaseDeadline.deadline_type.in_(VENCIDO_TYPES),
+                ),
             )
+            .order_by(CaseDeadline.due_date.asc(), CaseDeadline.id.asc())
             .all()
         )
-        reddening = [
-            r for r in rows
-            if _fase0.is_unreviewed_fatal_vencido(r, today) and _fase0.reddens(r, today)
-        ]
-        return _fatal_floor_applies(rows, reddening, today)
 
     @staticmethod
     def _apply_semaforo_override(

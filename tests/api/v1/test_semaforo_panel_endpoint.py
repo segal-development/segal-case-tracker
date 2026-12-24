@@ -201,7 +201,7 @@ def test_archived_case_or_inactive_deadline_excluded(client, db, people) -> None
 def test_vencidos_come_from_expired_unfiled_within_window(client, db, people, monkeypatch) -> None:
     case = make_case(db, people)
     recent = make_expired(db, case, due=date(2026, 10, 20))
-    make_expired(db, case, due=date(2026, 9, 1))  # outside the 30 day window
+    make_expired(db, case, due=date(2026, 9, 1))  # outside the 60 day window
     make_expired(db, case, due=date(2026, 10, 21), verdict="cumplido")  # we did act
 
     body = get(client)
@@ -211,18 +211,20 @@ def test_vencidos_come_from_expired_unfiled_within_window(client, db, people, mo
     assert row["level"] is None
     assert row["dias_habiles_remaining"] < 0
     assert row["rol"] == "C-1-2026"
-    assert body["expired_window_days"] == 30
+    assert body["expired_window_days"] == 60
 
 
-def test_window_is_the_existing_setting(client, db, people, monkeypatch) -> None:
-    case = make_case(db, people)
-    make_expired(db, case, due=date(2026, 9, 1))
+def test_window_is_the_single_60_day_rule(client, db, people, monkeypatch) -> None:
+    """S1: one window for every screen. The 30-day expired-notice setting only
+    governs the e-mail notice, never this list."""
+    inside = make_expired(db, make_case(db, people, rol="C-1-2026"), due=DAY3 - timedelta(days=60))
+    make_expired(db, make_case(db, people, rol="C-2-2026"), due=DAY3 - timedelta(days=61))
     monkeypatch.setattr(settings, "SEMAFORO_EXPIRED_WINDOW_DAYS", 0)
 
     body = get(client)
 
-    assert len(body["vencidos"]) == 1
-    assert body["expired_window_days"] == 0
+    assert [r["deadline_id"] for r in body["vencidos"]] == [inside.id]
+    assert body["expired_window_days"] == 60
 
 
 def test_expired_poder_is_not_returned(client, db, people) -> None:
@@ -380,9 +382,12 @@ class TestVencidosCarryTheirVerdict:
         make_expired(db, nunca, verdict="no_cumplido")
         db.commit()
 
-        filas = {f["rol"]: f for f in get(client)["vencidos"]}
-        assert filas["C-900-2026"]["verdict"] == "fuera_de_plazo"
-        assert filas["C-901-2026"]["verdict"] == "no_cumplido"
+        body = get(client)
+        # S1: a late filing is history, never pending.
+        assert [f["rol"] for f in body["vencidos"]] == ["C-901-2026"]
+        assert body["vencidos"][0]["verdict"] == "no_cumplido"
+        assert [f["rol"] for f in body["fuera_de_plazo"]] == ["C-900-2026"]
+        assert body["fuera_de_plazo"][0]["verdict"] == "fuera_de_plazo"
 
 
 def _audit(db, row, people, status, by_auditor=True):
@@ -405,7 +410,8 @@ def test_vencido_confirmed_cumplido_by_an_auditor_is_not_listed(client, db, peop
     row = make_expired(db, case, verdict="fuera_de_plazo")
     _audit(db, row, people, "cumplido")
 
-    assert get(client)["vencidos"] == []
+    body = get(client)
+    assert body["vencidos"] == [] and body["fuera_de_plazo"] == []
 
 
 def test_vencido_cumplido_without_an_auditor_is_still_listed(client, db, people) -> None:
@@ -414,7 +420,9 @@ def test_vencido_cumplido_without_an_auditor_is_still_listed(client, db, people)
     row = make_expired(db, case, verdict="fuera_de_plazo")
     _audit(db, row, people, "cumplido", by_auditor=False)
 
-    assert [r["deadline_id"] for r in get(client)["vencidos"]] == [row.id]
+    body = get(client)
+    assert body["vencidos"] == []
+    assert [r["deadline_id"] for r in body["fuera_de_plazo"]] == [row.id]
 
 
 def test_vencido_marked_no_cumplido_by_an_auditor_is_still_listed(client, db, people) -> None:

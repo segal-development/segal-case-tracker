@@ -379,21 +379,18 @@ class TestDemandadoEscritoClosesExcepciones:
         assert row.verdict_acted_on == self.due
         assert case.semaforo != "rojo"
 
-    def test_escrito_after_due_date_marks_no_cumplido_and_reddens_until_reviewed(self, db) -> None:
-        # Fase 0 (S3): a lost FATAL plazo no human has reviewed keeps the case rojo
-        # (it used to go green silently); a human mark clears it.
+    def test_escrito_after_due_date_marks_no_cumplido_and_is_history(self, db) -> None:
+        # S1 (L6/L7): status no_cumplido + verdict fuera_de_plazo = the escrito WAS
+        # filed, late. History only: no forced rojo, no motivo, no compliance flag.
         case = self._seed(db)
         _add_escrito(db, case.id, self.due + timedelta(days=3))
         _recompute(db, case)
         row = self._row(db, case)
         assert row.status == "no_cumplido"
         assert row.verdict == "fuera_de_plazo"
-        assert case.semaforo == "rojo"
-        assert case.semaforo_motivo.startswith("Plazo fatal vencido sin escrito: ")
-        row.marked_at = datetime(2026, 6, 16)
-        db.flush()
-        _recompute(db, case)
         assert case.semaforo != "rojo"
+        assert case.semaforo_motivo is None
+        assert case.plazo_fatal_incumplido is False
 
     def test_case_and_whitespace_are_normalised(self, db) -> None:
         case = self._seed(db)
@@ -1164,9 +1161,18 @@ class TestSideAware:
         # Court activity AFTER the excepciones window → overtaken.
         _add_movement(db, case.id, today - timedelta(days=3), "Tramitación", "Mero trámite")
         _recompute(db, case)
-        assert case.semaforo != "rojo", (
-            "overdue excepciones with later court activity must be overtaken (not ROJO)"
+        row = (
+            db.query(CaseDeadline)
+            .filter_by(case_id=case.id, deadline_type=DeadlineType.EXCEPCIONES_8D.value)
+            .one()
         )
+        # The row is overtaken (no longer the live actionable plazo)...
+        assert row.status == "superseded"
+        # ...but S1 (L7, difference 2): it was never filed and has no newer open
+        # row, so it is a vencido for 60 days and still reddens the case.
+        assert row.verdict == "no_cumplido"
+        assert case.semaforo == "rojo"
+        assert case.semaforo_motivo.startswith("Plazo fatal vencido sin escrito: ")
 
     def test_firm_side_matches_dotted_litigante_rut(self, db) -> None:
         """Regression (review Bug 1): a litigante RUT with dots must still match the
@@ -1450,18 +1456,28 @@ class TestSemaforoTransition:
 
     def test_rojo_to_verde_entered_rojo_false(self, db) -> None:
         """A case that leaves ROJO (e.g. the firm files its opposition) must
-        NOT report entered_rojo — only entering rojo alerts, not leaving it."""
+        NOT report entered_rojo — only entering rojo alerts, not leaving it.
+
+        The excepciones plazo is due TODAY (rojo) and the firm opposes on its last
+        day. S1 (L7): an opposition AFTER the due date would leave a lost plazo that
+        keeps the case rojo for 60 days, so leaving rojo needs a timely one."""
+        from app.services.business_days import add_business_days
+
+        notif = next(
+            TODAY - timedelta(days=k) for k in range(8, 20)
+            if add_business_days(TODAY - timedelta(days=k), 8) == TODAY
+        )
         case = _make_case(db)
         _set_side(db, case, "demandado")
         _add_movement(
-            db, case.id, TODAY - timedelta(days=30),
+            db, case.id, notif,
             "Gestión", "NOTIFICACIÓN DE DEMANDA (Exitosa)",
         )
         first = _recompute(db, case)
         assert first.entered_rojo is True
         assert case.semaforo == "rojo"
 
-        # Firm finally opposes today — EXCEPCIONES_8D window closes with activity.
+        # Firm opposes today, the last day — EXCEPCIONES_8D window closes with activity.
         _add_movement(
             db, case.id, TODAY, "Excepciones", "Opone excepciones",
         )
@@ -1594,32 +1610,43 @@ class TestPlazoFatalIncumplido:
             .one()
         )
 
-    def test_late_defense_flags_the_case(self, db) -> None:
+    def test_late_defense_is_history_not_flagged(self, db) -> None:
+        """S1 (L7, difference 1): an escrito filed LATE is not a plazo never filed.
+        Status no_cumplido + verdict fuera_de_plazo goes to the history list only."""
         case = self._seed(db)
         _add_escrito(db, case.id, self.due + timedelta(days=3))
         _recompute(db, case)
-        assert self._excepciones_row(db, case).status == "no_cumplido"
+        row = self._excepciones_row(db, case)
+        assert (row.status, row.verdict) == ("no_cumplido", "fuera_de_plazo")
+        assert case.plazo_fatal_incumplido is False
+
+    def test_never_filed_flags_the_case(self, db) -> None:
+        """No escrito at all: verdict no_cumplido, whatever status the row keeps."""
+        case = self._seed(db)
+        _recompute(db, case)
+        assert self._excepciones_row(db, case).verdict == "no_cumplido"
         assert case.plazo_fatal_incumplido is True
 
     def test_semaforo_is_unchanged_by_the_flag(self, db) -> None:
-        """Once a human reviewed the lost plazo (Fase 0 S3) the late case keeps the
-        semáforo it always had (the lost plazo leaves the active set), identical to
-        the on-time one. Unreviewed, it is rojo (see TestDemandadoEscritoClosesExcepciones)."""
-        late = self._seed(db)
-        _add_escrito(db, late.id, self.due + timedelta(days=3))
-        _recompute(db, late)
-        assert late.semaforo == "rojo"
-        db.query(CaseDeadline).filter_by(case_id=late.id).update({"marked_at": datetime(2026, 6, 16)})
+        """Once a human reviewed the lost plazo (L7: marked no_cumplido) the case
+        keeps the flag but the semáforo it always had (verde), identical to the
+        on-time one. Unreviewed, it is rojo."""
+        lost = self._seed(db)
+        _recompute(db, lost)
+        assert lost.semaforo == "rojo"
+        db.query(CaseDeadline).filter_by(case_id=lost.id).update(
+            {"status": "no_cumplido", "marked_at": datetime(2026, 6, 16)}
+        )
         db.flush()
-        _recompute(db, late)
-        assert late.plazo_fatal_incumplido is True
-        assert late.semaforo == "verde"
+        _recompute(db, lost)
+        assert lost.plazo_fatal_incumplido is True
+        assert lost.semaforo == "verde"
 
-        db.query(CaseDeadline).filter_by(case_id=late.id).update({"status": "cumplido"})
+        db.query(CaseDeadline).filter_by(case_id=lost.id).update({"status": "cumplido"})
         db.flush()
-        _recompute(db, late)
-        assert late.plazo_fatal_incumplido is False
-        assert late.semaforo == "verde"  # same color with or without the flag
+        _recompute(db, lost)
+        assert lost.plazo_fatal_incumplido is False
+        assert lost.semaforo == "verde"  # same color with or without the flag
 
     def test_on_time_defense_is_not_flagged(self, db) -> None:
         case = self._seed(db)
@@ -1631,6 +1658,7 @@ class TestPlazoFatalIncumplido:
     def test_missed_non_fatal_plazo_is_not_flagged(self, db) -> None:
         """termino_probatorio_10d is actionable for the firm but NOT fatal."""
         case = self._seed(db)
+        _add_escrito(db, case.id, self.due)  # excepciones met on time: not the loss here
         _inject_deadline(
             db, case.id, DeadlineType.TERMINO_PROBATORIO_10D,
             calendar_due=TODAY - timedelta(days=5), status="no_cumplido",
@@ -1650,12 +1678,13 @@ class TestPlazoFatalIncumplido:
         assert case.plazo_fatal_incumplido is False
 
     def test_flag_is_recomputed_when_the_auditor_corrects_the_row(self, db) -> None:
-        case = self._seed(db)
-        _add_escrito(db, case.id, self.due + timedelta(days=3))
+        case = self._seed(db)  # never filed
         _recompute(db, case)
         assert case.plazo_fatal_incumplido is True
 
-        self._excepciones_row(db, case).status = "cumplido"  # auditor correction
+        row = self._excepciones_row(db, case)
+        row.status = "cumplido"  # auditor correction
+        row.marked_at = datetime(2026, 6, 16)
         db.flush()
         _recompute(db, case)
         assert case.plazo_fatal_incumplido is False

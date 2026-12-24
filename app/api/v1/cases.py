@@ -20,7 +20,7 @@ from app.api.deps import (
     ALL_CASES,
 )
 from app.models.alert import Alert
-from app.models.case import EFFECTIVE_LAWYER_ID, Case
+from app.models.case import Case
 from app.models.case_deadline import CaseDeadline
 from app.models.lawyer import Lawyer
 from app.models.case_litigante import CaseLitigante
@@ -1045,6 +1045,9 @@ class PlazoVencidoSinEscritoItem(BaseModel):
     dias_desde: int
     #: True when the plazo is within the last 60 days, i.e. it still reddens the case.
     enrojece: bool
+    #: A human already marked it ``no_cumplido`` (reviewed): listed, not escalated,
+    #: and it no longer reddens the case.
+    revisado: bool = False
 
 
 class PlazosVencidosSinEscritoResponse(BaseModel):
@@ -1057,45 +1060,38 @@ async def plazos_vencidos_sin_escrito(
     _auditor_rut: str = Depends(require_auditor),
     db: Session = Depends(get_db),
 ):
-    """Fatal plazos lost (``no_cumplido``) that no human has reviewed yet, newest first.
+    """Fatal plazos expired with NO escrito filed, newest first (S1).
 
-    Admin/auditor only. ``enrojece`` = still within the 60 days that redden the case.
+    Exactly the semáforo's ``vencidos`` (same deadline_ids, same order): both
+    read ``plazos_vencidos``, the single rule. Selected on the verdict, never
+    on ``status == "no_cumplido"``, which also marks plazos filed LATE.
+
+    Admin/auditor only (whole firm). ``enrojece`` = still within the 60 days
+    that redden the case.
     """
-    from app.core.deadlines_config import DEADLINE_LABELS, FATAL_DEADLINE_VALUES
+    from datetime import timedelta
+
     from app.services import escalamiento_plazos as fase0
     from app.services.deadline_engine import _today_chile
+    from app.services.plazos_vencidos import plazos_vencidos
 
     today = _today_chile()
-    rows = (
-        db.query(CaseDeadline, Case, Court.name, Lawyer.name)
-        .join(Case, Case.id == CaseDeadline.case_id)
-        .outerjoin(Court, Court.id == Case.court_id)
-        .outerjoin(Lawyer, Lawyer.id == EFFECTIVE_LAWYER_ID)
-        .filter(
-            CaseDeadline.status == "no_cumplido",
-            CaseDeadline.deadline_type.in_(FATAL_DEADLINE_VALUES),
-            CaseDeadline.marked_by.is_(None),
-            CaseDeadline.marked_at.is_(None),
-            CaseDeadline.due_date < today,
-            Case.status != "archived",
-        )
-        .order_by(CaseDeadline.due_date.desc(), CaseDeadline.id.desc())
-        .all()
-    )
+    redden_from = today - timedelta(days=fase0.REDDEN_WINDOW_DAYS)
     items = [
         PlazoVencidoSinEscritoItem(
-            case_id=case.id,
-            rol=case.rol,
-            tribunal=court_name,
-            abogado=lawyer_name,
-            deadline_id=dl.id,
-            tipo=dl.deadline_type,
-            tipo_label=DEADLINE_LABELS.get(dl.deadline_type, dl.deadline_type),
-            due_date=dl.due_date,
-            dias_desde=(today - dl.due_date).days,
-            enrojece=fase0.reddens(dl, today),
+            case_id=r.case_id,
+            rol=r.rol,
+            tribunal=r.tribunal,
+            abogado=r.abogado_nombre,
+            deadline_id=r.deadline_id,
+            tipo=r.deadline_type,
+            tipo_label=r.label,
+            due_date=r.due_date,
+            dias_desde=(today - r.due_date).days,
+            enrojece=r.due_date >= redden_from,
+            revisado=r.revisado,
         )
-        for dl, case, court_name, lawyer_name in rows
+        for r in plazos_vencidos(db, today).vencidos
     ]
     return PlazosVencidosSinEscritoResponse(total=len(items), items=items)
 

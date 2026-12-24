@@ -48,14 +48,14 @@ def _login(client, lawyer):
     return client
 
 
-def _case_with_row(db, people, court, rol, due, *, marked=False, status="no_cumplido",
-                   dtype="excepciones_8d"):
+def _case_with_row(db, people, court, rol, due, *, marked=False, status="expired",
+                   dtype="excepciones_8d", verdict: str | None = "no_cumplido"):
     c = Case(lawyer_id=people["lawyer"].id, court_id=court.id, rol=rol, status="active",
              competencia="civil", created_at=datetime.utcnow(), updated_at=datetime.utcnow())
     db.add(c)
     db.flush()
     row = CaseDeadline(case_id=c.id, deadline_type=dtype, due_date=due,
-                       triggered_at=due - timedelta(days=15), status=status,
+                       triggered_at=due - timedelta(days=15), status=status, verdict=verdict,
                        marked_at=datetime(2026, 11, 10) if marked else None)
     db.add(row)
     db.commit()
@@ -64,11 +64,14 @@ def _case_with_row(db, people, court, rol, due, *, marked=False, status="no_cump
 
 @pytest.mark.parametrize("role", ["admin", "auditor"])
 def test_admin_and_auditor_get_the_list_newest_first(client, db, people, court, role):
-    _, old = _case_with_row(db, people, court, "C-1-2026", TODAY - timedelta(days=90))
+    _, old = _case_with_row(db, people, court, "C-1-2026", TODAY - timedelta(days=45))
     c_new, new = _case_with_row(db, people, court, "C-2-2026", date(2026, 10, 19))
-    _case_with_row(db, people, court, "C-3-2026", date(2026, 10, 1), marked=True)
-    _case_with_row(db, people, court, "C-4-2026", date(2026, 10, 1), status="active")
+    _case_with_row(db, people, court, "C-3-2026", date(2026, 10, 1), marked=True, status="cumplido")
+    _case_with_row(db, people, court, "C-4-2026", date(2026, 10, 1), verdict=None)
     _case_with_row(db, people, court, "C-5-2026", date(2026, 10, 1), dtype="observaciones_prueba_6d")
+    # S1/L6: status no_cumplido + verdict fuera_de_plazo = filed LATE, not pending.
+    _case_with_row(db, people, court, "C-6-2026", date(2026, 10, 1),
+                   status="no_cumplido", verdict="fuera_de_plazo")
 
     resp = _login(client, people[role]).get(URL)
 
@@ -81,9 +84,9 @@ def test_admin_and_auditor_get_the_list_newest_first(client, db, people, court, 
         "case_id": c_new.id, "rol": "C-2-2026", "tribunal": "12º Juzgado Civil",
         "abogado": "lawyer X", "deadline_id": new.id, "tipo": "excepciones_8d",
         "tipo_label": "Plazo para oponer excepciones", "due_date": "2026-10-19",
-        "dias_desde": 28, "enrojece": True,
+        "dias_desde": 28, "enrojece": True, "revisado": False,
     }
-    assert body["items"][1]["enrojece"] is False and body["items"][1]["dias_desde"] == 90
+    assert body["items"][1]["enrojece"] is True and body["items"][1]["dias_desde"] == 45
 
 
 @pytest.mark.parametrize("role", ["lawyer", "procurador"])
@@ -92,12 +95,31 @@ def test_lawyer_and_procurador_are_forbidden(client, db, people, court, role):
     assert _login(client, people[role]).get(URL).status_code == 403
 
 
-def test_marking_the_deadline_clears_it_from_the_list_and_the_redness(client, db, people, court):
+def test_marking_the_deadline_resolved_clears_it_from_the_list(client, db, people, court):
+    case, row = _case_with_row(db, people, court, "C-9-2026", date(2026, 10, 19))
+    c = _login(client, people["admin"])
+    assert c.get(URL).json()["total"] == 1
+    resp = c.put(f"/api/v1/cases/{case.id}/deadlines/{row.id}/status", json={"status": "cumplido"})
+    assert resp.status_code == 200
+    assert c.get(URL).json()["total"] == 0
+
+
+def test_marking_the_deadline_no_cumplido_keeps_it_listed(client, db, people, court):
+    """A human confirming no_cumplido confirms nothing was filed: still pending (S1)."""
     case, row = _case_with_row(db, people, court, "C-9-2026", date(2026, 10, 19))
     c = _login(client, people["admin"])
     resp = c.put(f"/api/v1/cases/{case.id}/deadlines/{row.id}/status", json={"status": "no_cumplido"})
     assert resp.status_code == 200
-    assert c.get(URL).json()["total"] == 0
+    assert [i["deadline_id"] for i in c.get(URL).json()["items"]] == [row.id]
+
+
+def test_marking_the_deadline_clears_the_redness(client, db, people, court):
+    """Engine behaviour (Fase 0), unchanged: a human mark stops the forced rojo."""
+    case, row = _case_with_row(db, people, court, "C-9-2026", date(2026, 10, 19),
+                               status="no_cumplido", verdict=None)
+    c = _login(client, people["admin"])
+    resp = c.put(f"/api/v1/cases/{case.id}/deadlines/{row.id}/status", json={"status": "no_cumplido"})
+    assert resp.status_code == 200
     db.refresh(case)
     assert case.semaforo_motivo is None
 
@@ -112,14 +134,16 @@ def test_case_detail_and_list_expose_the_reason(client, db, people, court):
     assert items[0]["semaforo_motivo"] == case.semaforo_motivo
 
 
-def test_over_60_days_is_listed_but_does_not_alert(client, db, people, court):
+def test_over_60_days_is_neither_listed_nor_alerted(client, db, people, court):
+    """S1: one 60-day window for every screen (was: listed forever, red for 60)."""
     from app.models.alert import Alert
     from app.services.deadline_engine import DeadlineEngine
 
     case, _row = _case_with_row(db, people, court, "C-77-2026", date(2026, 8, 1))
+    _case_with_row(db, people, court, "C-78-2026", TODAY - timedelta(days=60))
     DeadlineEngine.recompute_case(db, case)
     db.commit()
     assert db.query(Alert).filter(Alert.type == "plazo_fatal_vencido_escalado").count() == 0
     body = _login(client, people["admin"]).get(URL).json()
-    assert [i["rol"] for i in body["items"]] == ["C-77-2026"]
-    assert body["items"][0]["enrojece"] is False
+    assert [i["rol"] for i in body["items"]] == ["C-78-2026"]
+    assert body["items"][0]["enrojece"] is True

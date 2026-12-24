@@ -36,7 +36,6 @@ from app.core.deadlines_config import (
     PARALLEL_DEADLINE_VALUES,
     DeadlineType,
 )
-from app.config import settings
 from app.core.decision_rules import RECOMMENDATION_DISCLAIMER, resolve_rule
 from app.models.alert import Alert
 from app.models.case import Case
@@ -505,6 +504,9 @@ class SemaforoPanelRowResponse(BaseModel):
     #: Solo en ``vencidos``: no_cumplido = no se presento nada;
     #: fuera_de_plazo = SI se presento, tarde. Son cosas distintas.
     verdict: Optional[str] = None
+    #: ``vencidos`` / ``fuera_de_plazo``: a human already marked the plazo (reviewed).
+    #: Still listed; it no longer forces rojo nor escalates.
+    revisado: bool = False
     readings: List[SemaforoReadingResponse] = []
     #: Every lawyer on the plazo (several when the same case is stored under
     #: more than one firm lawyer and was collapsed into this row).
@@ -517,7 +519,10 @@ class SemaforoPanelResponse(BaseModel):
     today: date
     expired_window_days: int
     por_vencer: List[SemaforoPanelRowResponse]
+    #: Fatal plazos with NO escrito filed (verdict no_cumplido): pending.
     vencidos: List[SemaforoPanelRowResponse]
+    #: Escrito filed LATE (verdict fuera_de_plazo): history, never pending.
+    fuera_de_plazo: List[SemaforoPanelRowResponse] = []
 
 
 @router.get("/deadlines/semaforo", response_model=SemaforoPanelResponse)
@@ -528,13 +533,16 @@ async def get_semaforo_panel(
     """Fatal plazos for the home-screen panel. Read-only.
 
     ``por_vencer``: live plazos with the level from ``deadline_semaforo.assess``
-    (most urgent first). ``vencidos``: expired and unfiled inside
-    ``SEMAFORO_EXPIRED_WINDOW_DAYS``. Plazos that are the counterparty's are
-    never returned. Scoped via ``resolve_case_scope``: admin/auditor see the
-    firm, every other role its own cases.
+    (most urgent first). ``vencidos``: expired with no escrito filed, and
+    ``fuera_de_plazo``: filed late (history), both from ``plazos_vencidos``
+    inside ``VENCIDOS_WINDOW_DAYS`` (the single S1 rule the admin tarjeta
+    shares). Plazos that are the counterparty's are never returned. Scoped via
+    ``resolve_case_scope``: admin/auditor see the firm, every other role its
+    own cases.
     """
     from dataclasses import asdict
 
+    from app.services.plazos_vencidos import VENCIDOS_WINDOW_DAYS
     from app.services.semaforo_panel import build_panel
 
     scope = resolve_case_scope(db, current_lawyer)
@@ -542,9 +550,10 @@ async def get_semaforo_panel(
     panel = build_panel(db, today, None if scope is ALL_CASES else scope)
     return SemaforoPanelResponse(
         today=today,
-        expired_window_days=settings.SEMAFORO_EXPIRED_WINDOW_DAYS,
+        expired_window_days=VENCIDOS_WINDOW_DAYS,
         por_vencer=[SemaforoPanelRowResponse(**asdict(r)) for r in panel.por_vencer],
         vencidos=[SemaforoPanelRowResponse(**asdict(r)) for r in panel.vencidos],
+        fuera_de_plazo=[SemaforoPanelRowResponse(**asdict(r)) for r in panel.fuera_de_plazo],
     )
 
 
@@ -635,7 +644,12 @@ async def update_deadline_status(
     auditor_rut: str = Depends(require_auditor),
     db: Session = Depends(get_db),
 ):
-    """Mark a deadline as cumplido / no_cumplido / active (auditor or admin only)."""
+    """Mark a deadline as cumplido / no_cumplido / active (auditor or admin only).
+
+    A human decision stops the plazo's redness and its escalation. A lost fatal
+    plazo marked ``no_cumplido`` stays listed as a vencido with ``revisado=true``
+    (semáforo ``vencidos`` and the tarjeta); any other result takes it off the list.
+    """
     allowed_statuses = {"cumplido", "no_cumplido", "active"}
     if body.status not in allowed_statuses:
         raise HTTPException(status_code=422, detail=f"status must be one of {allowed_statuses}")
@@ -679,9 +693,12 @@ async def update_deadline_status(
             created_at=datetime.utcnow(),
         )
         db.add(alert)
-    # A human decision on a lost fatal plazo stops it reddening the case (Fase 0): the
-    # engine reads marked_by/marked_at, so refresh the semáforo now instead of waiting
-    # for the next sync. Best-effort: the mark itself must never fail because of it.
+    # A human decision on a lost fatal plazo stops it reddening the case and being
+    # escalated (Fase 0): the engine reads marked_by/marked_at, so refresh the semáforo
+    # now instead of waiting for the next sync. A ``no_cumplido`` mark keeps the plazo
+    # on the vencidos list (and ``plazo_fatal_incumplido``), flagged ``revisado``; any
+    # other result takes it off the list. Best-effort: the mark itself must never fail
+    # because of it.
     if body.status in ("no_cumplido", "cumplido"):
         try:
             from app.services.deadline_engine import DeadlineEngine

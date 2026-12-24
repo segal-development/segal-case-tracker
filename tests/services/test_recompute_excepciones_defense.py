@@ -106,9 +106,10 @@ def test_apply_closes_row_and_clears_rojo(db, owner):
     assert db.get(CaseDeadline, r_on_time.id).status == "cumplido"
     assert db.get(CaseDeadline, r_late.id).status == "no_cumplido"
     assert db.get(Case, on_time.id).semaforo != "rojo"
-    # Audit Fase 0 (S3): a fatal deadline closed as no_cumplido keeps the case rojo
-    # until a lawyer or admin reviews and marks it.
-    assert db.get(Case, late.id).semaforo == "rojo"
+    # S1 (L7): status no_cumplido here means the defense WAS filed, late
+    # (verdict fuera_de_plazo). History, not a lost plazo: it does not redden.
+    assert db.get(CaseDeadline, r_late.id).verdict == "fuera_de_plazo"
+    assert db.get(Case, late.id).semaforo != "rojo"
 
 
 def test_second_run_finds_nothing(db, owner):
@@ -190,7 +191,9 @@ def test_state_advanced_case_with_on_time_defense_is_cumplido_not_superseded(db,
     assert (result.to_cumplido, result.other) == (1, 0)
 
 
-def test_late_defense_writes_and_reports_plazo_fatal_incumplido(db, owner):
+def test_late_defense_is_not_flagged_plazo_fatal_incumplido(db, owner):
+    """S1 (L7): a late defense is filed (fuera_de_plazo), not lost: no flag.
+    Every candidate of this script has a defense escrito, so it never flags."""
     on_time = _case(db, owner, "C-20-2026", escrito="Opone excepciones", escrito_day=DUE)
     late = _case(
         db, owner, "C-21-2026", escrito="Opone excepciones",
@@ -201,13 +204,13 @@ def test_late_defense_writes_and_reports_plazo_fatal_incumplido(db, owner):
 
     result = run(db, apply=True)
 
-    assert result.to_fatal_flagged == 1
+    assert result.to_fatal_flagged == 0
     db.expire_all()
-    assert db.get(Case, late.id).plazo_fatal_incumplido is True
+    assert db.get(Case, late.id).plazo_fatal_incumplido is False
     assert db.get(Case, on_time.id).plazo_fatal_incumplido is False
 
 
-def test_dry_run_reports_the_flag_but_persists_nothing(db, owner):
+def test_dry_run_reports_no_flag_and_persists_nothing(db, owner):
     late = _case(
         db, owner, "C-22-2026", escrito="Opone excepciones",
         escrito_day=DUE + timedelta(days=3),
@@ -218,6 +221,6 @@ def test_dry_run_reports_the_flag_but_persists_nothing(db, owner):
 
     result = run(db)
 
-    assert result.to_fatal_flagged == 1
+    assert result.to_fatal_flagged == 0  # S1 (L7): a late defense is not a lost plazo
     db.expire_all()
     assert db.get(Case, case_id).plazo_fatal_incumplido is False
